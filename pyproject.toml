@@ -25,6 +25,7 @@ dependencies = [
     "tiktoken>=0.8",
     "geopy>=2.4.1",
     "python-multipart>=0.0.32",
+    "aiobotocore>=3.9.2",
 ]
 
 [dependency-groups]
@@ -70,6 +71,8 @@ module = [
     "tiktoken.*",
     "geopy.*",
     "arq.*",
+    "aiobotocore.*",
+    "botocore.*",
 ]
 ignore_missing_imports = true
 

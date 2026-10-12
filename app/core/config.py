@@ -50,6 +50,26 @@ class CryptoSettings(BaseSettings):
     master_key: str | None = None
 
 
+class StorageSettings(BaseSettings):
+    """S3-compatible object store (MinIO in dev/CI, Cloudflare R2 at deploy).
+
+    The store only ever holds app-encrypted ciphertext (write-paths D1); these are the connection
+    handle, not an encryption key. Credentials come from the environment (12-factor); the defaults
+    match the dev MinIO service in docker-compose. `path_style` addressing is required by MinIO.
+    """
+
+    model_config = SettingsConfigDict(
+        env_file=".env", env_file_encoding="utf-8", env_prefix="STORAGE_", extra="ignore"
+    )
+
+    endpoint_url: str = "http://localhost:9000"
+    access_key_id: str = "glasshouse"
+    secret_access_key: str = "glasshouse"  # noqa: S105 (dev/compose MinIO credential, not a secret)
+    bucket: str = "glasshouse-objects"
+    region: str = "us-east-1"
+    path_style: bool = True  # MinIO needs path-style; R2 accepts it too
+
+
 class AuthSettings(BaseSettings):
     """Clerk JWT verification. JWKS is cached; issuer/audience verified when configured."""
 
@@ -142,6 +162,11 @@ def get_redis_settings() -> RedisSettings:
 @lru_cache
 def get_crypto_settings() -> CryptoSettings:
     return CryptoSettings()
+
+
+@lru_cache
+def get_storage_settings() -> StorageSettings:
+    return StorageSettings()
 
 
 @lru_cache
