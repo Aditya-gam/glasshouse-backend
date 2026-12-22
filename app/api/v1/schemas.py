@@ -217,13 +217,18 @@ class DefendEdit(ApiModel):
 
 
 class DefendTarget(ApiModel):
+    """What the remediation defends. `before` is null when no calibrated reliability exists."""
+
     attribute: str
     value: str
-    before: Reliability
+    before: Reliability | None
+    # could the held-out adversary find the value before any edit? null when it was never measured
+    recovered: bool | None = None
 
 
 class DefendOptionRead(ApiModel):
-    """One frontier option; `after` is proven by the held-out adversary (point + interval)."""
+    """One frontier option. `recovered` says if the held-out adversary can still find the value;
+    `after` is null when no calibrated reliability exists."""
 
     key: Literal["minimal", "stronger", "remove", "decoy"]
     name: str
@@ -232,7 +237,7 @@ class DefendOptionRead(ApiModel):
     recommended: bool | None = None
     opt_in: bool | None = None
     remove: bool | None = None
-    after: Reliability
+    after: Reliability | None
     recovered: bool
     misled: str | None = None  # decoy: the wrong value the adversary now guesses
     utility: int | None

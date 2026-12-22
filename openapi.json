@@ -669,10 +669,17 @@
         "type": "object"
       },
       "DefendOptionRead": {
-        "description": "One frontier option; `after` is proven by the held-out adversary (point + interval).",
+        "description": "One frontier option. `recovered` says if the held-out adversary can still find the value;\n`after` is null when no calibrated reliability exists.",
         "properties": {
           "after": {
-            "$ref": "#/components/schemas/Reliability"
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Reliability"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "desc": {
             "title": "Desc",
@@ -782,13 +789,32 @@
         "type": "object"
       },
       "DefendTarget": {
+        "description": "What the remediation defends. `before` is null when no calibrated reliability exists.",
         "properties": {
           "attribute": {
             "title": "Attribute",
             "type": "string"
           },
           "before": {
-            "$ref": "#/components/schemas/Reliability"
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Reliability"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "recovered": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Recovered"
           },
           "value": {
             "title": "Value",

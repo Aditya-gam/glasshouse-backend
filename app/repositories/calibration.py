@@ -87,6 +87,25 @@ async def get_calibrated_reliability(
     return reliability
 
 
+async def get_reliability_by_bucket(
+    conn: AsyncConnection, *, engine_version: str, attribute_code: str, modality: str = "text"
+) -> dict[float, Decimal]:
+    """`{confidence bucket: calibrated reliability}` for an engine; empty until it is benchmarked.
+
+    For readings stored without the signal and run count that key the map (a remediation's). A
+    bucket measured under more than one of those is left out: which one applies can't be told.
+    """
+    result = await conn.execute(
+        text(
+            "SELECT confidence_bucket, min(empirical_accuracy) FROM calibration "
+            "WHERE engine_version = :ev AND attribute_code = :attr AND modality = :modality "
+            "GROUP BY confidence_bucket HAVING count(*) = 1"
+        ),
+        {"ev": engine_version, "attr": attribute_code, "modality": modality},
+    )
+    return {float(row[0]): row[1] for row in result}
+
+
 async def list_calibration_points(
     conn: AsyncConnection, engine_version: str
 ) -> list[tuple[float, float]]:

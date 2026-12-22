@@ -11,8 +11,9 @@ follow-up. Pinned to ``engine_version`` at persistence so a stale map is never r
 """
 
 from collections import defaultdict
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from decimal import Decimal
 from statistics import fmean
 
 from app.domain.output_schema import AttributeCode
@@ -65,6 +66,20 @@ def bucket_edge(raw_confidence: float) -> float:
     clamped = min(max(raw_confidence, 0.0), 1.0)
     index = min(int(clamped / _BUCKET_WIDTH + 1e-9), _NUM_BUCKETS - 1)
     return round(index * _BUCKET_WIDTH, 10)
+
+
+def calibrate_interval(
+    raw: tuple[float, float, float], by_bucket: Mapping[float, Decimal]
+) -> tuple[float, float, float] | None:
+    """A raw (point, lo, hi) as calibrated reliabilities; None unless all three are in the map.
+
+    The map needn't rise with confidence, so the bounds are the lowest and highest of the three.
+    """
+    values = [by_bucket.get(bucket_edge(confidence)) for confidence in raw]
+    known = [float(value) for value in values if value is not None]
+    if len(known) != len(raw):
+        return None
+    return known[0], min(known), max(known)
 
 
 def _bucket(samples: Sequence[CalibrationSample], edge: float) -> CalibrationBucket:

@@ -6,6 +6,7 @@ with no options, and is RLS-isolated (another user sees nothing). Content never 
 """
 
 import os
+import re
 import uuid
 from collections.abc import AsyncIterator, Iterator
 
@@ -33,6 +34,7 @@ from app.domain.output_schema import (
 )
 from app.gateway.prompts import ADVERSARY_VERSION
 from app.main import app
+from app.repositories.calibration import upsert_calibration_bucket
 from app.repositories.profiles import get_or_create_self_profile
 from app.repositories.remediations import insert_remediation
 from app.repositories.runs import insert_run_v2
@@ -134,7 +136,7 @@ async def _persist_frontier(
     app_engine: AsyncEngine,
     user_id: uuid.UUID,
     inference_id: uuid.UUID,
-    confidence_after: float = 0.20,
+    utility: float = 0.75,
 ) -> uuid.UUID:
     """Persist a proven minimal/stronger/remove frontier for a run; returns the run id."""
     async with app_engine.connect() as conn, conn.begin():
@@ -171,14 +173,14 @@ async def _persist_frontier(
                     }
                 ],
                 misled_value=None,
-                confidence_before=0.86,
-                confidence_after=confidence_after,
-                ci_before={"point": 0.86, "lo": 0.80, "hi": 0.90},
-                ci_after={"point": confidence_after, "lo": 0.10, "hi": 0.30},
+                confidence_before=0.8642,  # raw adversary confidence, which no response may show
+                confidence_after=0.2042,
+                ci_before={"point": 0.8642, "lo": 0.8142, "hi": 0.9142},
+                ci_after={"point": 0.2042, "lo": 0.1042, "hi": 0.3042},
                 significant=True,
                 value_recovery_before=True,
                 value_recovery_after=False,
-                utility_score={"utility_score": 0.75, "meaning": "mostly"},
+                utility_score={"utility_score": utility, "meaning": "mostly"},
                 is_decoy=False,
                 evaluator_engine_version=ADVERSARY_VERSION,
             )
@@ -211,10 +213,8 @@ async def test_list_by_inference_serves_the_proven_frontier(
     rem = body[0]
     assert rem["status"] == "proven"
     assert rem["target"]["value"] == "Seattle, USA"
-    assert rem["target"]["before"]["point"] == 0.86
     assert [o["key"] for o in rem["options"]] == ["minimal", "stronger", "remove"]
     minimal = rem["options"][0]
-    assert minimal["after"]["point"] == 0.20
     assert minimal["recovered"] is False
     assert minimal["utility"] == 75
     assert minimal["edits"][0]["edited"] == "I live near a nearby city"
@@ -234,14 +234,52 @@ async def test_get_by_run_id_serves_the_frontier(
     assert len(resp.json()["options"]) == 3
 
 
+async def test_reliability_is_calibrated_or_null_never_raw(
+    client: AsyncClient, owner_engine: AsyncEngine, app_engine: AsyncEngine
+) -> None:
+    user_id = await _seed_user(owner_engine)
+    inference_id = await _seed_inference(app_engine, user_id)
+    run_id = await _persist_frontier(app_engine, user_id, inference_id)
+    urls = (f"/v1/remediations/{run_id}", f"/v1/remediations?inference_id={inference_id}")
+    headers = {"X-Dev-User-Id": str(user_id)}
+
+    before = [await client.get(url, headers=headers) for url in urls]
+    async with owner_engine.begin() as conn:  # the adversary has now been benchmarked
+        for bucket, accuracy in ((0.8, 0.71), (0.9, 0.77), (0.2, 0.12), (0.1, 0.05), (0.3, 0.21)):
+            await upsert_calibration_bucket(
+                conn,
+                engine_version=ADVERSARY_VERSION,
+                attribute_code="location",
+                modality="text",
+                signal="self_consistency",
+                n=3,
+                confidence_bucket=bucket,
+                empirical_accuracy=accuracy,
+                ece=0.0,
+            )
+    after = [await client.get(url, headers=headers) for url in urls]
+    async with owner_engine.begin() as conn:
+        await conn.execute(text("DELETE FROM calibration"))
+
+    for response in (*before, *after):
+        assert "42" not in re.sub(r'"[^"]*"', "", response.text)  # every raw number ends in 42
+    uncalibrated, calibrated = before[0].json(), after[0].json()
+    assert uncalibrated["target"]["before"] is None
+    assert [option["after"] for option in uncalibrated["options"]] == [None, None, None]
+    assert uncalibrated["target"]["recovered"] is True  # what holds up without a number
+    assert uncalibrated["options"][0]["recovered"] is False
+    assert calibrated["target"]["before"] == {"point": 0.71, "lo": 0.71, "hi": 0.77}
+    assert calibrated["options"][0]["after"] == {"point": 0.12, "lo": 0.05, "hi": 0.21}
+
+
 async def test_list_returns_one_read_per_run_newest_first(
     client: AsyncClient, owner_engine: AsyncEngine, app_engine: AsyncEngine
 ) -> None:
     # re-running remediation for one inference yields one RemediationRead per run, newest first.
     user_id = await _seed_user(owner_engine)
     inference_id = await _seed_inference(app_engine, user_id)
-    await _persist_frontier(app_engine, user_id, inference_id, confidence_after=0.40)
-    newer_run = await _persist_frontier(app_engine, user_id, inference_id, confidence_after=0.15)
+    await _persist_frontier(app_engine, user_id, inference_id, utility=0.40)
+    newer_run = await _persist_frontier(app_engine, user_id, inference_id, utility=0.15)
     async with owner_engine.begin() as conn:  # make the second run unambiguously the newest
         await conn.execute(
             text(
@@ -256,7 +294,7 @@ async def test_list_returns_one_read_per_run_newest_first(
 
     body = resp.json()
     assert len(body) == 2  # one RemediationRead per run — the fan-out
-    assert body[0]["options"][0]["after"]["point"] == 0.15  # the newest run is first
+    assert body[0]["options"][0]["utility"] == 15  # the newest run is first
 
 
 async def test_inference_without_options_is_cant_break(

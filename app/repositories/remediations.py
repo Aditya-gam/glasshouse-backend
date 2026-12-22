@@ -43,9 +43,10 @@ async def insert_remediation(
 ) -> UUID:
     """Insert one proven remediation; `edited_text` is encrypted at rest (NULL stays NULL).
 
-    The before/after are the held-out evaluator adversary's calibrated confidences + bootstrap
-    intervals; `significant` is the noise-floor verdict and `value_recovery_*` the top-3 flip — the
-    honest, advise-only claim the frontier renders. JSONB columns are bound + cast, never built.
+    The before/after are the held-out evaluator adversary's **raw** confidences + bootstrap
+    intervals, never shown to the user as they are; `significant` is the noise-floor verdict and
+    `value_recovery_*` the top-3 flip — the honest, advise-only claim the frontier renders. JSONB
+    columns are bound + cast, never built.
     """
     result = await conn.execute(
         text(
@@ -101,6 +102,7 @@ class FrontierRow:
     edited_text: str | None
     span_changes: list[dict[str, Any]]
     misled_value: str | None
+    # `confidence_*` and `ci_*` are raw: calibrate them before they leave the API
     confidence_before: Decimal
     confidence_after: Decimal
     ci_before: dict[str, Any]
@@ -110,6 +112,7 @@ class FrontierRow:
     value_recovery_after: bool
     utility_score: dict[str, Any]
     is_decoy: bool
+    evaluator_engine_version: str | None  # the engine whose calibration applies
 
 
 def _to_frontier_row(row: Any) -> FrontierRow:
@@ -128,6 +131,7 @@ def _to_frontier_row(row: Any) -> FrontierRow:
         value_recovery_after=row[11],
         utility_score=row[12] or {},
         is_decoy=row[13],
+        evaluator_engine_version=row[14],
     )
 
 
@@ -146,7 +150,7 @@ async def list_frontier_by_run(
             "       THEN decrypt_field(app_user_id(), edited_text_ct, :mk)::text ELSE NULL END, "
             "  span_changes, misled_value, confidence_before, confidence_after, ci_before, "
             "  ci_after, significant, value_recovery_before, value_recovery_after, utility_score, "
-            "  is_decoy "
+            "  is_decoy, evaluator_engine_version "
             "FROM remediations WHERE run_id = :run "
             "ORDER BY array_position("
             "  ARRAY['minimal','stronger','remove','decoy'], option_key), created_at"
