@@ -12,17 +12,22 @@ again at each download, so a revoke also closes a bundle that was built before i
 
 The bundle is stored encrypted under its own key, wrapped by the user's DEK (write-paths D1), and
 expires. Nothing here logs content.
+
+An account can hold any number of posts, and everyone must be able to get theirs. So the posts are
+streamed into the archive, and no lock is held while it is built: that can take minutes, and
+canceling the run or deleting the account must not wait for it.
 """
 
 import logging
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from app.db.crypto import ensure_user_dek
-from app.db.rls import set_rls_context
-from app.domain.export_bundle import EXPORT_VERSION, ExportData, build_bundle
+from app.db.rls import scoped_transaction, set_rls_context
+from app.domain.export_bundle import EXPORT_VERSION, BundleWriter, ExportData
 from app.repositories import export_bundles as bundles_repo
 from app.repositories import export_data as data_repo
 from app.repositories import profiles as profiles_repo
@@ -83,7 +88,6 @@ async def _collect(
             "consent_history": await data_repo.list_consent_history(conn, user_id),
         },
         imports=await data_repo.list_imports(conn, user_id),
-        items=await data_repo.list_items(conn, user_id, master_key),
         inferences=await data_repo.list_inferences(conn, user_id, master_key, art9=art9),
         candidates=await data_repo.list_candidates(conn, user_id, master_key, art9=art9),
         evidence=await data_repo.list_evidence(conn, user_id, master_key, art9=art9),
@@ -93,8 +97,40 @@ async def _collect(
     )
 
 
+@dataclass(frozen=True)
+class _BuiltBundle:
+    archive: bytes
+    counts: dict[str, int]
+    includes_special_category: bool
+
+
+async def _build(
+    engine: AsyncEngine, user_id: UUID, identity: users_repo.AccountIdentity, master_key: str
+) -> _BuiltBundle:
+    """Read the user's data and render the archive.
+
+    One read-only snapshot, so the files agree with each other whatever is written meanwhile.
+    """
+    writer = BundleWriter(datetime.now(UTC))
+    items = 0
+    async with engine.connect() as conn:
+        await conn.execution_options(isolation_level="REPEATABLE READ", postgresql_readonly=True)
+        async with conn.begin():
+            await set_rls_context(conn, user_id)
+            art9 = await has_special_category_consent(conn)
+            with writer.content() as add_page:
+                async for page in data_repo.stream_items(conn, user_id, master_key):
+                    add_page(page)
+                    items += len(page)
+            data = await _collect(conn, user_id, identity, master_key, art9=art9)
+    counts = data.counts(items=items)
+    return _BuiltBundle(
+        archive=writer.finish(data, counts=counts), counts=counts, includes_special_category=art9
+    )
+
+
 async def execute_export_run(
-    conn: AsyncConnection,
+    engine: AsyncEngine,
     owner_engine: AsyncEngine,
     store: ObjectStore,
     *,
@@ -103,11 +139,11 @@ async def execute_export_run(
     master_key: str,
     ttl_hours: int,
 ) -> None:
-    """Build, encrypt and store the bundle for a queued run; a no-op if it can't be claimed.
+    """Build, encrypt and store the bundle for a run; a no-op if it can't be claimed.
 
-    `conn` is an app-role connection with no open transaction. The owner engine does the two things
-    the app role may not: read the user's own `users` row, and create their data key if they never
-    stored anything (an export is their right all the same, and the bundle has to be encrypted).
+    `engine` is the app role's. The owner engine does the two things that role may not: read the
+    user's own `users` row, and create their data key if they never stored anything (an export is
+    their right all the same, and the bundle has to be encrypted).
 
     The run's status, the audit event and the bundle row commit together. If they don't, the object
     is deleted again; should that fail too, it stays unreadable, since its key was never saved.
@@ -118,41 +154,47 @@ async def execute_export_run(
             return  # erased before pickup; the run went with the account
         await ensure_user_dek(owner_conn, user_id, master_key)
 
+    async with scoped_transaction(engine, user_id) as conn:
+        # From `running` too: a job that died is run again and finds the run already claimed.
+        if not await runs_repo.set_run_status_where(
+            conn, run_id, "running", allowed_from=("queued", "running")
+        ):
+            return  # canceled before pickup, or already done
+
+    bundle = await _build(engine, user_id, identity, master_key)
+
     stored: StoredObject | None = None
+    committed = False
     try:
-        async with conn.begin():
-            await set_rls_context(conn, user_id)
+        async with scoped_transaction(engine, user_id) as conn:
+            # The run before the object: account deletion takes its locks in that order, and the
+            # other way round the two would deadlock.
             if not await runs_repo.set_run_status_where(
-                conn, run_id, "running", allowed_from=("queued",)
-            ):
-                return  # canceled before pickup, or already done
-            art9 = await has_special_category_consent(conn)
-            data = await _collect(conn, user_id, identity, master_key, art9=art9)
-            await write_audit_event(conn, "export", data.counts())
-            await runs_repo.set_run_status_where(
                 conn, run_id, "succeeded", allowed_from=("running",), finished=True
-            )
+            ):
+                return  # canceled, or gone with the account, while this was building
             stored = await put_object(
                 conn,
                 store,
                 owner_user_id=user_id,
-                data=build_bundle(data, generated_at=datetime.now(UTC)),
+                data=bundle.archive,
                 master_key=master_key,
                 prefix=_OBJECT_PREFIX,
             )
+            await write_audit_event(conn, "export", bundle.counts)
             await bundles_repo.insert_bundle(
                 conn,
                 run_id=run_id,
                 owner_user_id=user_id,
                 object_ref=stored.key_path,
                 wrapped_key=stored.wrapped_key,
-                includes_special_category=art9,
+                includes_special_category=bundle.includes_special_category,
                 ttl_hours=ttl_hours,
             )
-    except Exception:
-        if stored is not None:
+        committed = True
+    finally:
+        if stored is not None and not committed:
             await delete_object(store, key_path=stored.key_path)
-        raise
 
 
 async def open_bundle(

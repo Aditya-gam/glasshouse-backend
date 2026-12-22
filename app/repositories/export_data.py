@@ -15,6 +15,7 @@ reasoning for a location can name a birthplace, and `reasoning_reveals_art9` can
 user's own post and is never withheld, the rule the attribution read already follows.
 """
 
+from collections.abc import AsyncIterator
 from typing import Any
 from uuid import UUID
 
@@ -22,6 +23,7 @@ from sqlalchemy import TextClause, text
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 Row = dict[str, Any]
+_ITEMS_PER_PAGE = 1000
 
 
 async def _rows(conn: AsyncConnection, statement: TextClause, **params: object) -> list[Row]:
@@ -79,10 +81,15 @@ async def list_runs(conn: AsyncConnection, user_id: UUID) -> list[Row]:
     )
 
 
-async def list_items(conn: AsyncConnection, user_id: UUID, master_key: str) -> list[Row]:
-    """The user's stored posts, decrypted."""
-    return await _rows(
-        conn,
+async def stream_items(
+    conn: AsyncConnection, user_id: UUID, master_key: str
+) -> AsyncIterator[list[Row]]:
+    """The user's stored posts, decrypted, a page at a time: an account can hold any number.
+
+    One server-side cursor, not one query per page, so the sort runs once and each post is decrypted
+    only when its page is read.
+    """
+    result = await conn.stream(
         text(
             "SELECT i.id, i.import_source_id AS import_id, s.platform, i.posted_at, "
             "  i.original_tz AS original_time_zone, i.created_at AS stored_at, i.expires_at, "
@@ -91,9 +98,12 @@ async def list_items(conn: AsyncConnection, user_id: UUID, master_key: str) -> l
             "WHERE i.owner_user_id = :user_id "
             "ORDER BY COALESCE(i.posted_at, i.created_at), i.id"
         ),
-        user_id=user_id,
-        mk=master_key,
+        {"user_id": user_id, "mk": master_key},
+        execution_options={"yield_per": _ITEMS_PER_PAGE},
     )
+    # The size again: a mapping result ignores `yield_per` and would return every row at once.
+    async for page in result.mappings().partitions(_ITEMS_PER_PAGE):
+        yield [dict(row) for row in page]
 
 
 async def list_inferences(

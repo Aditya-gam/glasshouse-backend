@@ -1,4 +1,4 @@
-"""The export bundle's format: a zip of JSON files with a plain-text guide (W5). Pure, no IO.
+"""The export bundle's format: a zip of JSON files with a plain-text guide (W5). In memory, no IO.
 
 JSON because the right to portability asks for a structured, machine-readable format; the guide is
 for the person who opens it. `EXPORT_VERSION` names the layout and changes with it.
@@ -7,6 +7,8 @@ for the person who opens it. `EXPORT_VERSION` names the layout and changes with 
 import io
 import zipfile
 from collections import defaultdict
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -59,11 +61,10 @@ NOT INCLUDED
 
 @dataclass(frozen=True)
 class ExportData:
-    """Everything the bundle holds, already decrypted and with withheld values removed."""
+    """What the bundle holds besides the posts, decrypted and with withheld values removed."""
 
     account: Row
     imports: list[Row]
-    items: list[Row]
     inferences: list[Row]
     candidates: list[Row]
     evidence: list[Row]
@@ -71,11 +72,11 @@ class ExportData:
     runs: list[Row]
     includes_special_category: bool
 
-    def counts(self) -> dict[str, int]:
+    def counts(self, *, items: int) -> dict[str, int]:
         """Record counts for the summary and the audit event — never content."""
         return {
             "imports": len(self.imports),
-            "items": len(self.items),
+            "items": items,
             "inferences": len(self.inferences),
             "remediations": len(self.remediations),
             "consents": len(self.account["consent_history"]),
@@ -103,27 +104,53 @@ def _nest(parents: list[Row], children: dict[str, list[Row]]) -> list[Row]:
     ]
 
 
-def build_bundle(data: ExportData, *, generated_at: datetime) -> bytes:
-    """Render the archive in memory."""
-    files: dict[str, object] = {
-        "summary.json": {
-            "format": EXPORT_VERSION,
-            "generated_at": generated_at,
-            "special_category_included": data.includes_special_category,
-            "counts": data.counts(),
-        },
-        "account.json": data.account,
-        "imports.json": data.imports,
-        "content.json": data.items,
-        "inferences.json": _nest(
-            data.inferences, {"candidates": data.candidates, "evidence": data.evidence}
-        ),
-        "remediations.json": data.remediations,
-        "runs.json": data.runs,
-    }
-    buffer = io.BytesIO()
-    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
-        archive.writestr("README.txt", _GUIDE)
+class BundleWriter:
+    """Renders the archive. Only its compressed form accumulates, so posts can be added in pages."""
+
+    def __init__(self, generated_at: datetime) -> None:
+        self._generated_at = generated_at
+        self._buffer = io.BytesIO()
+        self._archive = zipfile.ZipFile(self._buffer, "w", zipfile.ZIP_DEFLATED)
+        self._archive.writestr("README.txt", _GUIDE)
+
+    @contextmanager
+    def content(self) -> Iterator[Callable[[list[Row]], None]]:
+        """Write `content.json` through the function this yields, one page of posts per call."""
+        entry_info = zipfile.ZipInfo("content.json", self._generated_at.timetuple()[:6])
+        entry_info.compress_type = zipfile.ZIP_DEFLATED
+        # zip64 has to be chosen up front, because the size of a streamed file isn't known yet.
+        with self._archive.open(entry_info, "w", force_zip64=True) as entry:
+            separator = b"["
+
+            def add_page(posts: list[Row]) -> None:
+                nonlocal separator
+                for post in posts:
+                    # JSON escapes line breaks inside strings, so this indents structure only.
+                    body = to_json(post, indent=2).replace(b"\n", b"\n  ")
+                    entry.write(separator + b"\n  " + body)
+                    separator = b","
+
+            yield add_page
+            entry.write(b"[]" if separator == b"[" else b"\n]")
+
+    def finish(self, data: ExportData, *, counts: dict[str, int]) -> bytes:
+        """Add the remaining files and return the archive."""
+        files: dict[str, object] = {
+            "account.json": data.account,
+            "imports.json": data.imports,
+            "inferences.json": _nest(
+                data.inferences, {"candidates": data.candidates, "evidence": data.evidence}
+            ),
+            "remediations.json": data.remediations,
+            "runs.json": data.runs,
+            "summary.json": {
+                "format": EXPORT_VERSION,
+                "generated_at": self._generated_at,
+                "special_category_included": data.includes_special_category,
+                "counts": counts,
+            },
+        }
         for name, content in files.items():
-            archive.writestr(name, to_json(content, indent=2))
-    return buffer.getvalue()
+            self._archive.writestr(name, to_json(content, indent=2))
+        self._archive.close()
+        return self._buffer.getvalue()

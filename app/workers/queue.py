@@ -12,7 +12,7 @@ from arq.worker import func
 
 from app.core.config import get_redis_settings
 from app.workers.attack import attack_run
-from app.workers.export import export_run
+from app.workers.export import EXPORT_TIMEOUT_SECONDS, export_run
 from app.workers.ingestion import (
     INGESTION_MAX_TRIES,
     INGESTION_TIMEOUT_SECONDS,
@@ -39,7 +39,7 @@ class WorkerSettings:
         attack_run,
         remediation_run,
         func(ingestion_run, timeout=INGESTION_TIMEOUT_SECONDS, max_tries=INGESTION_MAX_TRIES),
-        export_run,
+        func(export_run, timeout=EXPORT_TIMEOUT_SECONDS),
     ]
     cron_jobs = [cron(staging_sweep, minute=17), cron(purge_expired, minute=47)]  # hourly
     redis_settings = _redis_settings()
