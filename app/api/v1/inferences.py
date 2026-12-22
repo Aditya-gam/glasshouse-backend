@@ -125,14 +125,27 @@ async def get_inference(
 async def confirm_inference(
     inference_id: UUID,
     body: InferenceConfirm,
+    # function scope: commit before the response is sent, so a 200 always means "stored".
+    conn: Annotated[AsyncConnection, Depends(get_scoped_session, scope="function")],
     user_id: Annotated[UUID, Depends(get_current_user)],
 ) -> InferenceConfirmRead:
-    """Confirm/deny a candidate of this inference (upsert into `inference_feedback`); lands at W6.
+    """Confirm/deny a candidate of this inference (upsert into `inference_feedback`).
 
     Takes the candidate id, not its value (write-paths D7). 404 for an inference the user does not
-    own (no existence signal).
+    own (no existence signal), and the same 404 for a candidate that is not one of this inference's.
     """
-    raise NotImplementedYet("confirm/deny lands in M5.W (W6)")
+    stored = await inferences_repo.upsert_feedback(
+        conn,
+        user_id=user_id,
+        inference_id=inference_id,
+        candidate_id=body.candidate_id,
+        confirmed=body.confirmed,
+    )
+    if not stored:
+        raise NotFound("inference or candidate not found")
+    return InferenceConfirmRead(
+        inference_id=inference_id, candidate_id=body.candidate_id, confirmed=body.confirmed
+    )
 
 
 @router.post("/{inference_id}/remediations", status_code=status.HTTP_202_ACCEPTED)

@@ -36,6 +36,7 @@ _OWNED_TABLES = (
     "inferences",
     "inference_candidates",
     "inference_evidence",
+    "inference_feedback",
     "run_metrics",
     "exif_findings",
     "remediations",
@@ -107,6 +108,12 @@ def _seed_chain(cur: psycopg.Cursor, user_id: uuid.UUID) -> dict[str, uuid.UUID]
         cand,
         item,
     )
+    feedback = one(
+        "INSERT INTO inference_feedback (inference_id, candidate_id, confirmed) "
+        "VALUES (%s, %s, true) RETURNING id",
+        inf,
+        cand,
+    )
     metric = one("INSERT INTO run_metrics (run_id) VALUES (%s) RETURNING id", run)
     remediation = one(
         "INSERT INTO remediations (profile_id, inference_id, run_id, action) "
@@ -127,6 +134,7 @@ def _seed_chain(cur: psycopg.Cursor, user_id: uuid.UUID) -> dict[str, uuid.UUID]
         "inferences": inf,
         "inference_candidates": cand,
         "inference_evidence": evidence,
+        "inference_feedback": feedback,
         "run_metrics": metric,
         "remediations": remediation,
     }
@@ -218,6 +226,38 @@ async def test_write_isolation_blocks_cross_tenant(
                 ),
                 {"pid": seeded["B"]["profiles"], "owner": _USERS["B"], "ct": b"\x00"},
             )
+
+
+async def test_feedback_cannot_be_written_on_another_users_inference(
+    app_engine: AsyncEngine, seeded: dict[str, dict[str, uuid.UUID]]
+) -> None:
+    # B already has this row; matching on the message proves the policy refuses, not the unique key.
+    async with app_engine.connect() as conn, conn.begin() as tx:
+        await set_rls_context(conn, _USERS["A"])
+        with pytest.raises(DBAPIError, match="row-level security"):
+            await conn.execute(
+                text(
+                    "INSERT INTO inference_feedback (inference_id, candidate_id, confirmed) "
+                    "VALUES (:inf, :cand, true)"
+                ),
+                {
+                    "inf": seeded["B"]["inferences"],
+                    "cand": seeded["B"]["inference_candidates"],
+                },
+            )
+        await tx.rollback()
+
+
+async def test_feedback_of_another_user_cannot_be_changed(
+    app_engine: AsyncEngine, seeded: dict[str, dict[str, uuid.UUID]]
+) -> None:
+    async with app_engine.connect() as conn, conn.begin():
+        await set_rls_context(conn, _USERS["A"])
+        result = await conn.execute(
+            text("UPDATE inference_feedback SET confirmed = false WHERE id = :id"),
+            {"id": seeded["B"]["inference_feedback"]},
+        )
+        assert result.rowcount == 0
 
 
 async def test_app_role_cannot_read_data_keys(

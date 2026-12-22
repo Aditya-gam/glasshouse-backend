@@ -8,6 +8,7 @@ from collections.abc import Iterator
 import psycopg
 import pytest
 from alembic.config import Config
+from alembic.script import ScriptDirectory
 from testcontainers.postgres import PostgresContainer
 
 from alembic import command
@@ -32,6 +33,7 @@ _CORE_TABLES = {
     "inferences",
     "inference_candidates",
     "inference_evidence",
+    "inference_feedback",
     "run_metrics",
     "eval_labels",
     "eval_results",
@@ -135,3 +137,57 @@ def test_0011_downgrades_and_reapplies_over_duplicate_consents(
             assert active == [("new",)]
     finally:
         get_database_settings.cache_clear()
+
+
+# Everything 0012 creates or changes, as Postgres itself describes it.
+_FEEDBACK_SCHEMA_QUERIES = (
+    "SELECT table_name, column_name, data_type, is_nullable, column_default "
+    "FROM information_schema.columns "
+    "WHERE table_name IN ('inference_feedback', 'inference_candidates')",
+    "SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid::regclass::text "
+    "IN ('inference_feedback', 'inference_candidates')",
+    "SELECT indexname, indexdef FROM pg_indexes "
+    "WHERE tablename IN ('inference_feedback', 'inference_candidates')",
+    "SELECT policyname, cmd, qual, with_check FROM pg_policies "
+    "WHERE tablename = 'inference_feedback'",
+    "SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE relname = 'inference_feedback'",
+    "SELECT privilege_type FROM information_schema.role_table_grants "
+    "WHERE table_name = 'inference_feedback' AND grantee = 'glasshouse_app'",
+)
+
+
+def test_inference_feedback_downgrades_and_reapplies_identically(
+    migration_container: PostgresContainer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """0012 on an existing database (its own DDL) matches a fresh one (0001's model metadata)."""
+    monkeypatch.setenv("DATABASE_URL", migration_container.get_connection_url(driver="asyncpg"))
+    get_database_settings.cache_clear()
+    config = Config("alembic.ini")
+    before_0012 = ScriptDirectory.from_config(config).get_revision("0012").down_revision
+    assert isinstance(before_0012, str)
+
+    def snapshot() -> list[set[tuple[object, ...]]]:
+        with psycopg.connect(
+            host=migration_container.get_container_host_ip(),
+            port=int(migration_container.get_exposed_port(5432)),
+            user="glasshouse",
+            password="glasshouse",
+            dbname="glasshouse",
+        ) as conn:
+            return [set(conn.execute(query)) for query in _FEEDBACK_SCHEMA_QUERIES]
+
+    try:
+        command.upgrade(config, "head")
+        fresh = snapshot()
+        command.downgrade(config, before_0012)
+        downgraded = snapshot()
+        command.upgrade(config, "head")
+        reapplied = snapshot()
+    finally:
+        get_database_settings.cache_clear()
+
+    assert all(fresh)  # every query found something to compare
+    assert not any("inference_feedback" in str(rows) for rows in downgraded)
+    assert "idx_inference_candidates_inference_id" in str(downgraded[2])  # 0001's index is back
+    assert "uq_inference_candidates_inference_id_id" not in str(downgraded[1])
+    assert reapplied == fresh

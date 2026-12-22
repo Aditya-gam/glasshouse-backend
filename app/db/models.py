@@ -18,6 +18,7 @@ from sqlalchemy import (
     CheckConstraint,
     DateTime,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     Integer,
     LargeBinary,
@@ -272,6 +273,10 @@ class Inference(_UuidPk, _Timestamped, Base):
 
 class InferenceCandidate(_UuidPk, Base):
     __tablename__ = "inference_candidates"
+    # The target of `inference_feedback`'s composite FK (migration 0012).
+    __table_args__ = (
+        UniqueConstraint("inference_id", "id", name="uq_inference_candidates_inference_id_id"),
+    )
 
     inference_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("inferences.id", ondelete="CASCADE"))
     rank: Mapped[int] = mapped_column(Integer)
@@ -303,6 +308,27 @@ class InferenceEvidence(_UuidPk, Base):
     citation_frequency: Mapped[Decimal | None] = mapped_column(Numeric)
     marginal_effect: Mapped[Decimal | None] = mapped_column(Numeric)
     rationale_ct: Mapped[bytes | None] = mapped_column(LargeBinary)
+
+
+class InferenceFeedback(_UuidPk, _Timestamped, Base):
+    __tablename__ = "inference_feedback"
+    # The user's confirm/deny, one row per (inference, candidate) — never the candidate's value. The
+    # composite FK ties the candidate to *this* inference, not just to any existing one.
+    __table_args__ = (
+        UniqueConstraint(
+            "inference_id", "candidate_id", name="uq_inference_feedback_inference_candidate"
+        ),
+        ForeignKeyConstraint(
+            ["inference_id", "candidate_id"],
+            ["inference_candidates.inference_id", "inference_candidates.id"],
+            name="fk_inference_feedback_candidate",
+            ondelete="CASCADE",
+        ),
+    )
+
+    inference_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("inferences.id", ondelete="CASCADE"))
+    candidate_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
+    confirmed: Mapped[bool] = mapped_column(Boolean)
 
 
 class RunMetric(_UuidPk, _Timestamped, Base):
