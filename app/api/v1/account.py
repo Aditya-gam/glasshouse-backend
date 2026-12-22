@@ -1,9 +1,9 @@
 """Account endpoints — data-subject rights + consent.
 
-The account read and consent grant/revoke are live (W1); each consent change writes an audit event.
-The rest are contract-first stubs (write-paths WC) whose DTOs + signatures are frozen for the
-frontend client: W3 (erasure — synchronous, 204, D5), W4 (retention), W5 (export — a run with an
-owner-only expiring download, D2).
+The account read, consent grant/revoke (W1) and erasure (W3 — synchronous, 204, D5) are live; each
+consent change and erasure writes an audit event. The rest are contract-first stubs (write-paths WC)
+whose DTOs + signatures are frozen for the frontend client: W4 (retention), W5 (export — a run with
+an owner-only expiring download, D2).
 """
 
 from typing import Annotated
@@ -11,9 +11,15 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, status
 from fastapi.responses import StreamingResponse
-from sqlalchemy.ext.asyncio import AsyncConnection
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
-from app.api.deps import get_current_user, get_scoped_session
+from app.api.deps import (
+    find_current_user,
+    get_current_user,
+    get_object_store,
+    get_owner_engine,
+    get_scoped_session,
+)
 from app.api.errors import NotImplementedYet
 from app.api.v1.schemas import (
     AccountRead,
@@ -30,10 +36,12 @@ from app.core.config import get_consent_settings
 from app.repositories import connected_accounts as connected_accounts_repo
 from app.repositories import consents as consents_repo
 from app.services import consent as consent_service
+from app.services.erasure import erase_user
+from app.storage.base import ObjectStore
 
 router = APIRouter(prefix="/v1/account", tags=["account"])
 
-_NOT_YET = "account write paths land in M5.W (W3/W4/W5)"
+_NOT_YET = "account write paths land in M5.W (W4/W5)"
 # A grant whose policy_version is not the current one is refused.
 _PROBLEM = {"model": Problem, "content": {"application/problem+json": {}}}
 
@@ -134,9 +142,16 @@ async def download_export(
 
 
 @router.delete("", status_code=status.HTTP_204_NO_CONTENT)
-async def erase_account(user_id: Annotated[UUID, Depends(get_current_user)]) -> None:
+async def erase_account(
+    user_id: Annotated[UUID | None, Depends(find_current_user)],
+    engine: Annotated[AsyncEngine, Depends(get_owner_engine)],
+    store: Annotated[ObjectStore, Depends(get_object_store)],
+) -> None:
     """Erasure — synchronous crypto-shred + cascade + object deletion; 204 when done (D5).
 
     The user id comes from the verified token only. The frontend deletes the Clerk identity after.
     """
-    raise NotImplementedYet(_NOT_YET)
+    # No row for a valid token: already erased. A client that lost the first 204 needs this one to
+    # go on and delete the Clerk identity.
+    if user_id is not None:
+        await erase_user(engine, store, user_id)

@@ -42,3 +42,4 @@ class WorkerSettings:
     cron_jobs = [cron(staging_sweep, minute=17)]  # hourly
     redis_settings = _redis_settings()
     max_tries = 3  # retries-with-backoff, then dead-letter (run-lifecycle.md)
+    keep_result = 0  # nobody reads results; a kept one could outlive the account it is about

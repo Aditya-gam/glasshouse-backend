@@ -3,7 +3,7 @@
 Mirrors the attack worker: opens an RLS-scoped session on the app role, **re-checks consent**
 (revocation is immediate), resolves the master key locally (never via the queue), and executes the
 pre-created run to prove + persist one advise-only remediation. On failure the run is marked
-terminal; non-consent failures re-raise for arq retry/DLQ. Content/secrets are never logged.
+terminal; non-consent failures end the job with `JobFailed`. Content/secrets are never logged.
 """
 
 import logging
@@ -28,6 +28,7 @@ from app.services.consent import (
 from app.services.geocoding import default_geocoder
 from app.services.occupation import GatewayOccupationJudge
 from app.services.remediation import execute_remediation_run
+from app.workers.errors import JobFailed
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +44,7 @@ async def remediation_run(
     run_uuid, owner_uuid, inference_uuid = UUID(run_id), UUID(owner_user_id), UUID(inference_id)
     master_key = crypto.get_master_key()  # resolved locally — never carried in the job payload
     gateway = GatewayClient()
+    failure: str | None = None
     async with app_engine.connect() as conn:
         try:
             async with conn.begin():
@@ -74,11 +76,12 @@ async def remediation_run(
             logger.warning("remediation run %s blocked: consent revoked", run_id)
             await _mark_failed(conn, owner_uuid, run_uuid)  # terminal, not retried
         except Exception as exc:
-            logger.error(
-                "remediation run %s failed: %s", run_id, type(exc).__name__
-            )  # type only, no PII
+            failure = type(exc).__name__  # the type only: the error itself can hold content
+        # Outside the handler, so an error raised from here on can't carry the original along.
+        if failure is not None:
+            logger.error("remediation run %s failed: %s", run_id, failure)
             await _mark_failed(conn, owner_uuid, run_uuid)
-            raise  # let arq retry with backoff, then dead-letter
+            raise JobFailed(failure)
 
 
 async def _mark_failed(conn: AsyncConnection, owner_uuid: UUID, run_uuid: UUID) -> None:

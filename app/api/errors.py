@@ -17,6 +17,7 @@ from app.services.consent import (
     DecoyNotConfirmedError,
     StalePolicyVersionError,
 )
+from app.services.erasure import ErasureBusyError
 
 _PROBLEM_BASE = "https://glasshouse.app/problems"
 _MEDIA_TYPE = "application/problem+json"
@@ -154,11 +155,23 @@ async def _stale_policy_handler(request: Request, exc: Exception) -> JSONRespons
     )
 
 
+async def _erasure_busy_handler(request: Request, exc: Exception) -> JSONResponse:
+    """A job of the user's is still running, so nothing was erased → 503; retry the call."""
+    return _problem(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        title="Account is in use",
+        problem_type=f"{_PROBLEM_BASE}/erasure-busy",
+        detail=str(exc),  # a fixed message
+        instance=request.url.path,
+    )
+
+
 def register_error_handlers(app: FastAPI) -> None:
     """Wire the problem+json handlers onto the app."""
     app.add_exception_handler(DomainError, _domain_handler)
     app.add_exception_handler(ConsentRequiredError, _consent_handler)
     app.add_exception_handler(DecoyNotConfirmedError, _decoy_handler)
     app.add_exception_handler(StalePolicyVersionError, _stale_policy_handler)
+    app.add_exception_handler(ErasureBusyError, _erasure_busy_handler)
     app.add_exception_handler(StarletteHTTPException, _http_handler)
     app.add_exception_handler(RequestValidationError, _validation_handler)
