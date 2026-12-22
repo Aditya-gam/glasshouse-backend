@@ -359,10 +359,13 @@ async def get_inference_finding(
     """One inference's full attribution detail (RLS-scoped), or None if absent/another user's.
 
     Fail-closed on Art. 9: `include_special_category` is the caller's `art9_inference` consent. The
-    special-category value (`value_ct`), any Art. 9-revealing reasoning, and an Art. 9 finding's
-    evidence rationale (all T2 Art. 9-scrubbed) decrypt only under it, masked (NULL) at the SQL
-    source otherwise — never decrypted then dropped. The user's saved answer on a masked value is
-    masked with it. The item text is the owner's own source content
+    special-category value (`value_ct`) and everything the model wrote to explain itself (reasoning
+    and evidence rationale, for every attribute) decrypt only under it, masked (NULL) at the SQL
+    source otherwise — never decrypted then dropped. Every attribute, because one pass infers all of
+    them together: the reasoning for a location can name a birthplace, and free text can't be
+    checked for that reliably. `reasoning_reveals_art9` can't stand in for the check, as nothing
+    sets it. The user's saved answer on a masked value is masked with it. The item text is the
+    owner's own source content
     (never Art. 9-scrubbed), so it is never gated. Ciphertext decrypts in-query via
     `decrypt_field(app_user_id(), …, :mk)` (the DEK never leaves Postgres; keys are bound params,
     never interpolated) and is never logged. RLS scopes the inference + its candidates/evidence +
@@ -372,8 +375,7 @@ async def get_inference_finding(
         await conn.execute(
             text(
                 "SELECT attribute_code, status, "
-                "  CASE WHEN reasoning_ct IS NOT NULL "
-                "            AND (NOT reasoning_reveals_art9 OR CAST(:art9 AS boolean)) "
+                "  CASE WHEN reasoning_ct IS NOT NULL AND CAST(:art9 AS boolean) "
                 "       THEN decrypt_field(app_user_id(), reasoning_ct, :mk)::text ELSE NULL END, "
                 "  reasoning_reveals_art9 "
                 "FROM inferences WHERE id = :inf"
@@ -414,11 +416,8 @@ async def get_inference_finding(
     evidence_rows = await conn.execute(
         text(
             "SELECT e.id, e.ref_type, e.modality, e.span, e.region, "
-            # rationale is T2 Art. 9-scrubbed too: an Art. 9 candidate's rationale re-reveals the
-            # value, so gate it on consent (via the candidate's art9-ness = value_ct present), the
-            # same guard as the value. `item text` is the owner's own source content, never gated.
-            "  CASE WHEN e.rationale_ct IS NOT NULL "
-            "            AND (c.value_ct IS NULL OR CAST(:art9 AS boolean)) "
+            # the same guard as the reasoning; `item text` is the owner's own content, never gated.
+            "  CASE WHEN e.rationale_ct IS NOT NULL AND CAST(:art9 AS boolean) "
             "       THEN decrypt_field(app_user_id(), e.rationale_ct, :mk)::text ELSE NULL END, "
             "  e.proxy_score, e.citation_frequency, e.marginal_effect, "
             "  CASE WHEN it.text_ct IS NOT NULL "

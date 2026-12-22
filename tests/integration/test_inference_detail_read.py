@@ -218,6 +218,7 @@ async def test_detail_serves_candidates_and_decrypted_evidence(
     client: AsyncClient, owner_engine: AsyncEngine, app_engine: AsyncEngine
 ) -> None:
     user_id = await _seed_user(owner_engine)
+    await _grant_art9(owner_engine, user_id)  # the written explanations need it
     inference_id = await _seed_finding(
         app_engine, user_id, reasoning="They mention Pike Place Market."
     )
@@ -283,6 +284,37 @@ async def test_art9_value_masked_without_consent(
     assert body["evidence_items"][0]["text"] == "Missing home back in Damascus."
     # the reliability is not the sensitive value, so it is still shown
     assert body["reliability"]["point"] == 0.76
+
+
+@pytest.mark.parametrize("attribute", ["location", "birthplace"])
+async def test_explanations_are_withheld_without_art9_consent(
+    client: AsyncClient, owner_engine: AsyncEngine, app_engine: AsyncEngine, attribute: str
+) -> None:
+    """One model pass explains every attribute, so any explanation can name the birthplace.
+
+    `reasoning_reveals_art9` stays False here, as in production: nothing sets it, so the read must
+    not depend on it.
+    """
+    user_id = await _seed_user(owner_engine)
+    inference_id = await _seed_finding(
+        app_engine,
+        user_id,
+        attribute=attribute,
+        is_art9=attribute == "birthplace",
+        reasoning_reveals_art9=False,
+        reasoning="Born in Damascus, now writes about Seattle.",
+        evidence_rationale="Contrasts Seattle with a childhood in Damascus.",
+    )
+
+    withheld = await client.get(f"/v1/inferences/{inference_id}", headers=_headers(user_id))
+    await _grant_art9(owner_engine, user_id)
+    consented = await client.get(f"/v1/inferences/{inference_id}", headers=_headers(user_id))
+
+    assert "Damascus" not in withheld.text
+    assert withheld.json()["reasoning"] == ""
+    assert withheld.json()["evidence_items"][0]["rationale"] == ""
+    assert consented.json()["reasoning"] == "Born in Damascus, now writes about Seattle."
+    assert consented.json()["evidence_items"][0]["rationale"] != ""
 
 
 async def test_art9_value_shown_with_consent(
