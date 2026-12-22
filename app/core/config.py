@@ -108,6 +108,21 @@ class AuthSettings(BaseSettings):
     clerk_webhook_secret: str | None = None
 
 
+class DeletedLoginSettings(BaseSettings):
+    """How long a deleted Clerk login is remembered (services/deleted_logins).
+
+    `hash_key` is a secret of its own, not the master key. `days` can't exceed the 30 days users are
+    told about; below 30, a `user.created` that Clerk replays late can recreate a deleted account.
+    """
+
+    model_config = SettingsConfigDict(
+        env_file=".env", env_file_encoding="utf-8", env_prefix="DELETED_LOGIN_", extra="ignore"
+    )
+
+    hash_key: str | None = None
+    days: int = Field(default=30, ge=1, le=30)
+
+
 class ConsentSettings(BaseSettings):
     """The consent policy version a grant must cite (write-paths D4).
 
@@ -221,6 +236,11 @@ def get_export_settings() -> ExportSettings:
 @lru_cache
 def get_auth_settings() -> AuthSettings:
     return AuthSettings()
+
+
+@lru_cache
+def get_deleted_login_settings() -> DeletedLoginSettings:
+    return DeletedLoginSettings()
 
 
 @lru_cache

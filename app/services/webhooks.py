@@ -1,11 +1,12 @@
 """Clerk webhook handling — Svix-verified, idempotent user sync (webhooks.md).
 
 Verify the Svix signature before processing, then mirror user.created/updated into the users table;
-user.deleted erases the user. Svix retries and does not keep order, so only user.created may create
-a row: a late user.updated must not bring back someone who was erased. Membership/org sync is a
-follow-up.
+user.deleted erases the user. Svix retries and does not keep order, and a late event must not bring
+back someone who was erased: only user.created may create a row, and not for a deleted login.
+Membership/org sync is a follow-up.
 """
 
+import logging
 from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncEngine
@@ -13,8 +14,11 @@ from svix.webhooks import Webhook, WebhookVerificationError
 
 from app.core.config import get_auth_settings
 from app.repositories.users import get_user_id_by_clerk_id, update_user_email, upsert_user
+from app.services.deleted_logins import is_deleted_login, remember_deleted_login
 from app.services.erasure import erase_user
 from app.storage.base import ObjectStore
+
+logger = logging.getLogger(__name__)
 
 
 class WebhookError(Exception):
@@ -58,11 +62,18 @@ async def handle_clerk_event(
         return
     if event_type == "user.created":
         async with engine.begin() as conn:
+            if await is_deleted_login(conn, clerk_user_id):
+                logger.info("clerk webhook: ignored 1 user.created event for a deleted login")
+                return
             await upsert_user(conn, clerk_user_id, _primary_email(data))
     elif event_type == "user.updated":
         async with engine.begin() as conn:
             await update_user_email(conn, clerk_user_id, _primary_email(data))
     elif event_type == "user.deleted":
+        # Remembered even if there is no such user: this event can overtake user.created. Before the
+        # lookup, so that a creation under way is either found below or refused.
+        async with engine.begin() as conn:
+            await remember_deleted_login(conn, clerk_user_id)
         async with engine.connect() as conn:
             user_id = await get_user_id_by_clerk_id(conn, clerk_user_id)
         if user_id is not None:  # None after `DELETE /v1/account`, or on a repeated delivery

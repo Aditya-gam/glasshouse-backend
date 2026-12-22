@@ -44,7 +44,7 @@ def _user_event(event_type: str, clerk_user_id: str, email: str | None = None) -
 
 
 @pytest.fixture
-def _configured(monkeypatch: pytest.MonkeyPatch) -> None:
+def _configured(monkeypatch: pytest.MonkeyPatch, deleted_login_key: None) -> None:
     monkeypatch.setenv("CLERK_WEBHOOK_SECRET", _SECRET)
     get_auth_settings.cache_clear()
 

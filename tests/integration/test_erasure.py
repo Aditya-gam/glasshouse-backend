@@ -25,6 +25,7 @@ from app.db.crypto import provision_user_dek
 from app.db.models import Base
 from app.db.rls import set_rls_context
 from app.main import app
+from app.services.deleted_logins import purge_deleted_logins
 from app.services.erasure import erase_user
 from app.services.objects import ObjectUnrecoverable, StoredObject, get_object, put_object
 from app.services.webhooks import handle_clerk_event
@@ -43,6 +44,10 @@ _REFERENCE_TABLES = {
     "permissions",
     "role_permissions",
 }
+# Kept after an erasure on purpose: a keyed hash of the login. The tests below check it by itself.
+_DELETED_LOGINS = "deleted_logins"
+
+pytestmark = pytest.mark.usefixtures("deleted_login_key")
 
 # One row in every table that can hold a user's data. `:uid` is the user; ids are per seeding.
 _SEED = (
@@ -164,8 +169,13 @@ async def _row_counts(engine: AsyncEngine) -> dict[str, int]:
         return {
             name: (await conn.execute(select(func.count()).select_from(table))).scalar_one()
             for name, table in Base.metadata.tables.items()
-            if name not in _REFERENCE_TABLES
+            if name not in _REFERENCE_TABLES and name != _DELETED_LOGINS
         }
+
+
+async def _deleted_logins(engine: AsyncEngine) -> set[str]:
+    async with engine.connect() as conn:
+        return set((await conn.execute(text("SELECT login_hmac FROM deleted_logins"))).scalars())
 
 
 async def _read(engine: AsyncEngine, store: S3ObjectStore, user: _SeededUser) -> bytes:
@@ -220,6 +230,7 @@ async def test_failed_object_deletion_leaves_the_database_unchanged(
 ) -> None:
     user = await _seed_user(engine, object_store)
     before = await _row_counts(engine)
+    remembered = await _deleted_logins(engine)
 
     async def refuse(prefix: str) -> None:
         raise ObjectDeleteFailed("1 object(s) could not be deleted")
@@ -230,6 +241,7 @@ async def test_failed_object_deletion_leaves_the_database_unchanged(
             await erase_user(engine, object_store, user.id)
 
     assert await _row_counts(engine) == before  # not even the audit event
+    assert await _deleted_logins(engine) == remembered
     assert await _read(engine, object_store, user) == _PLAINTEXT
 
 
@@ -248,7 +260,39 @@ async def test_repeated_calls_and_late_webhooks_change_nothing(
 
     assert (await client.delete("/v1/account", headers=headers)).status_code == 204
     data = {"id": user.clerk_id, "email_addresses": [{"id": "e", "email_address": "a@b.com"}]}
-    for event_type in ("user.deleted", "user.updated"):  # Clerk does not deliver in order
+    # Clerk does not deliver in order, and lets a message be sent again for 30 days.
+    for event_type in ("user.created", "user.deleted", "user.updated", "user.created"):
         await handle_clerk_event(engine, object_store, {"type": event_type, "data": data})
 
     assert await _row_counts(engine) == erased
+
+
+async def test_deletion_that_overtakes_the_creation_still_wins_until_it_expires(
+    engine: AsyncEngine, object_store: S3ObjectStore
+) -> None:
+    data = {"id": f"user_{uuid.uuid4().hex}"}
+    before = await _row_counts(engine)
+    known = await _deleted_logins(engine)
+
+    await handle_clerk_event(engine, object_store, {"type": "user.deleted", "data": data})
+    await handle_clerk_event(engine, object_store, {"type": "user.created", "data": data})
+
+    assert await _row_counts(engine) == before
+    (login_hmac,) = await _deleted_logins(engine) - known
+    assert data["id"] not in login_hmac  # a hash, not the id
+
+    async with engine.begin() as conn:
+        days_left = await conn.execute(
+            text(
+                "SELECT extract(day FROM expires_at - now()) FROM deleted_logins "
+                "WHERE login_hmac = :h"
+            ),
+            {"h": login_hmac},
+        )
+        assert days_left.scalar_one() == 29  # 30 days, less the moments since
+        await conn.execute(
+            text("UPDATE deleted_logins SET expires_at = now() WHERE login_hmac = :h"),
+            {"h": login_hmac},
+        )
+    assert await purge_deleted_logins(engine) == 1
+    assert login_hmac not in await _deleted_logins(engine)

@@ -24,7 +24,7 @@ from testcontainers.core.container import DockerContainer
 from testcontainers.core.wait_strategies import HttpWaitStrategy
 from testcontainers.postgres import PostgresContainer
 
-from app.core.config import StorageSettings
+from app.core.config import StorageSettings, get_deleted_login_settings
 from app.storage.s3 import S3ObjectStore
 
 _PG_IMAGE = "pgvector/pgvector:pg16"
@@ -96,3 +96,12 @@ async def s3(storage_settings: StorageSettings) -> AsyncIterator[Any]:
         config=Config(s3={"addressing_style": "path"}, max_pool_connections=32),
     ) as client:
         yield client
+
+
+@pytest.fixture
+def deleted_login_key(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Configure the hash key that creating or deleting a Clerk login needs."""
+    monkeypatch.setenv("DELETED_LOGIN_HASH_KEY", "test-deleted-login-key")
+    get_deleted_login_settings.cache_clear()
+    yield
+    get_deleted_login_settings.cache_clear()
