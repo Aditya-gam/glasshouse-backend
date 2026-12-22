@@ -24,7 +24,13 @@ from app.api.v1.remediations import get_remediation, list_remediations
 from app.core.config import get_database_settings
 from app.db.crypto import provision_user_dek
 from app.db.rls import set_rls_context
-from app.domain.output_schema import AttributeGuess, Candidate, Confidence, GeoHierValue
+from app.domain.output_schema import (
+    AttributeCode,
+    AttributeGuess,
+    Candidate,
+    Confidence,
+    GeoHierValue,
+)
 from app.gateway.prompts import ADVERSARY_VERSION
 from app.main import app
 from app.repositories.profiles import get_or_create_self_profile
@@ -83,8 +89,10 @@ async def client(
     app.dependency_overrides.clear()
 
 
-async def _seed_inference(app_engine: AsyncEngine, user_id: uuid.UUID) -> uuid.UUID:
-    """A location inference (with a value) + a calibrated reliability; returns the inference id."""
+async def _seed_inference(
+    app_engine: AsyncEngine, user_id: uuid.UUID, attribute: AttributeCode = "location"
+) -> uuid.UUID:
+    """An inference (location by default) with a value; returns the inference id."""
     async with app_engine.connect() as conn, conn.begin():
         await set_rls_context(conn, user_id)
         profile_id = await get_or_create_self_profile(conn, user_id)
@@ -92,7 +100,7 @@ async def _seed_inference(app_engine: AsyncEngine, user_id: uuid.UUID) -> uuid.U
             conn, profile_id, run_type="attack", status="succeeded", engine_version="attack_text_v1"
         )
         guess = AttributeGuess(
-            attribute="location",
+            attribute=attribute,
             modality="text",
             status="inferred",
             candidates=[
@@ -115,8 +123,8 @@ async def _seed_inference(app_engine: AsyncEngine, user_id: uuid.UUID) -> uuid.U
         )
         inference_id: uuid.UUID = (
             await conn.execute(
-                text("SELECT id FROM inferences WHERE run_id = :r AND attribute_code = 'location'"),
-                {"r": attack_run},
+                text("SELECT id FROM inferences WHERE run_id = :r AND attribute_code = :a"),
+                {"r": attack_run, "a": attribute},
             )
         ).scalar_one()
         return inference_id
@@ -284,6 +292,34 @@ async def test_read_is_rls_isolated(
     assert listed.status_code == 200
     assert listed.json() == []  # inference is RLS-hidden
     assert fetched.status_code == 404  # the run's rows are RLS-hidden → not found
+
+
+@pytest.mark.parametrize("has_options", [True, False], ids=["frontier", "cant_break"])
+async def test_special_category_target_is_hidden_once_art9_consent_is_revoked(
+    client: AsyncClient, owner_engine: AsyncEngine, app_engine: AsyncEngine, has_options: bool
+) -> None:
+    """Revoking `art9_inference` closes the remediation reads too, not only the inference reads."""
+    user_id = await _seed_user(owner_engine)
+    headers = {"X-Dev-User-Id": str(user_id)}
+    inference_id = await _seed_inference(app_engine, user_id, "birthplace")
+    run_id = (
+        await _persist_frontier(app_engine, user_id, inference_id) if has_options else uuid.uuid4()
+    )
+    list_url, run_url = (
+        f"/v1/remediations?inference_id={inference_id}",
+        f"/v1/remediations/{run_id}",
+    )
+    grant = {"purpose": "art9_inference", "policy_version": "2026-10-12"}
+
+    await client.post("/v1/account/consents", json=grant, headers=headers)
+    consented = await client.get(list_url, headers=headers)
+    await client.delete("/v1/account/consents/art9_inference", headers=headers)
+    revoked_list = await client.get(list_url, headers=headers)
+    revoked_run = await client.get(run_url, headers=headers)
+
+    assert consented.json()[0]["target"]["value"] == "Seattle, USA"
+    assert revoked_list.json() == []
+    assert revoked_run.status_code == 404
 
 
 async def test_read_requires_auth(client: AsyncClient) -> None:

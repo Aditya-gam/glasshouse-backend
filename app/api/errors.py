@@ -12,7 +12,11 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from app.services.consent import ConsentRequiredError, DecoyNotConfirmedError
+from app.services.consent import (
+    ConsentRequiredError,
+    DecoyNotConfirmedError,
+    StalePolicyVersionError,
+)
 
 _PROBLEM_BASE = "https://glasshouse.app/problems"
 _MEDIA_TYPE = "application/problem+json"
@@ -110,10 +114,22 @@ async def _decoy_handler(request: Request, exc: Exception) -> JSONResponse:
     )
 
 
+async def _stale_policy_handler(request: Request, exc: Exception) -> JSONResponse:
+    """A grant cited a policy version that is not the current one → 409 (nothing recorded)."""
+    return _problem(
+        status_code=status.HTTP_409_CONFLICT,
+        title="Stale policy version",
+        problem_type=f"{_PROBLEM_BASE}/consent-version-stale",
+        detail=str(exc),  # a fixed message — never the submitted value
+        instance=request.url.path,
+    )
+
+
 def register_error_handlers(app: FastAPI) -> None:
     """Wire the problem+json handlers onto the app."""
     app.add_exception_handler(DomainError, _domain_handler)
     app.add_exception_handler(ConsentRequiredError, _consent_handler)
     app.add_exception_handler(DecoyNotConfirmedError, _decoy_handler)
+    app.add_exception_handler(StalePolicyVersionError, _stale_policy_handler)
     app.add_exception_handler(StarletteHTTPException, _http_handler)
     app.add_exception_handler(RequestValidationError, _validation_handler)

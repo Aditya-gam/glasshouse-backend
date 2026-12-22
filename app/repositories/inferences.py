@@ -174,25 +174,26 @@ async def get_inference_profile(conn: AsyncConnection, inference_id: UUID) -> UU
 
 
 async def get_inference_target(
-    conn: AsyncConnection, inference_id: UUID, master_key: str
+    conn: AsyncConnection, inference_id: UUID, master_key: str, *, include_special_category: bool
 ) -> InferenceTarget | None:
     """The target inference's attribute + profile + decrypted top-1 value, or None if absent/hidden.
 
     RLS-scoped: another user's inference (or a missing id) returns None so the worker fails closed.
-    The Art. 9 value is decrypted in-query with the caller's DEK, so plaintext never leaves the DB.
+    The Art. 9 value is decrypted in-query with the caller's DEK, and only when
+    `include_special_category`; otherwise `value` is None (the guard the other reads use).
     """
     result = await conn.execute(
         text(
             "SELECT i.attribute_code, i.profile_id, "
             "  CASE WHEN c.value IS NOT NULL THEN c.value "
-            "       WHEN c.value_ct IS NOT NULL "
+            "       WHEN c.value_ct IS NOT NULL AND CAST(:art9 AS boolean) "
             "         THEN decrypt_field(app_user_id(), c.value_ct, :mk)::jsonb "
             "       ELSE NULL END AS value "
             "FROM inferences i "
             "LEFT JOIN inference_candidates c ON c.inference_id = i.id AND c.rank = 1 "
             "WHERE i.id = :inf"
         ),
-        {"mk": master_key, "inf": inference_id},
+        {"mk": master_key, "inf": inference_id, "art9": include_special_category},
     )
     row = result.first()
     if row is None:

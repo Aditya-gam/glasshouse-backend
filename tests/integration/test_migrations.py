@@ -90,3 +90,48 @@ def test_upgrade_head_builds_schema(
     assert functions == _CRYPTO_FUNCTIONS
     assert role is not None
     assert hnsw is not None
+
+
+def test_0011_downgrades_and_reapplies_over_duplicate_consents(
+    migration_container: PostgresContainer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """0011 comes off cleanly, and re-applies on a database that already holds duplicate consents.
+
+    Before the unique index nothing stopped two active rows for one purpose; the newest one wins.
+    """
+    monkeypatch.setenv("DATABASE_URL", migration_container.get_connection_url(driver="asyncpg"))
+    get_database_settings.cache_clear()
+    config = Config("alembic.ini")
+    present = (
+        "SELECT to_regprocedure('write_audit_event(text, jsonb)') IS NOT NULL, "
+        "to_regclass('uq_consents_active') IS NOT NULL"
+    )
+    try:
+        command.upgrade(config, "head")
+        with psycopg.connect(
+            host=migration_container.get_container_host_ip(),
+            port=int(migration_container.get_exposed_port(5432)),
+            user="glasshouse",
+            password="glasshouse",
+            dbname="glasshouse",
+            autocommit=True,
+        ) as conn:
+            assert conn.execute(present).fetchone() == (True, True)
+
+            command.downgrade(config, "0010")
+            assert conn.execute(present).fetchone() == (False, False)
+
+            conn.execute(
+                "WITH u AS (INSERT INTO users DEFAULT VALUES RETURNING id) "
+                "INSERT INTO consents (user_id, purpose, policy_version, granted_at) "
+                "SELECT u.id, 'self_audit', v.version, v.at::timestamptz FROM u, "
+                "(VALUES ('old', '2026-01-01Z'), ('new', '2026-02-01Z')) AS v(version, at)"
+            )
+            command.upgrade(config, "head")
+            assert conn.execute(present).fetchone() == (True, True)
+            active = conn.execute(
+                "SELECT policy_version FROM consents WHERE revoked_at IS NULL"
+            ).fetchall()
+            assert active == [("new",)]
+    finally:
+        get_database_settings.cache_clear()
