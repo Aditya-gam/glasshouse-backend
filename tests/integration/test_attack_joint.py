@@ -384,3 +384,15 @@ async def test_birthplace_skipped_without_special_category_consent(
             )
         }
     assert "location" in attributes and "birthplace" not in attributes  # Art. 9 skipped
+    async with owner_engine.connect() as conn:
+        # nor any explanation: the model writes them together, so one for a location can name it.
+        explanations = await conn.execute(
+            text(
+                "SELECT count(i.reasoning_ct) + count(e.rationale_ct), count(e.span) "
+                "FROM inferences i JOIN inference_candidates c ON c.inference_id = i.id "
+                "JOIN inference_evidence e ON e.candidate_id = c.id WHERE i.run_id = :r"
+            ),
+            {"r": run_id},
+        )
+        written, quotes = explanations.one()
+    assert written == 0 and quotes > 0  # the user's own quotes stay
