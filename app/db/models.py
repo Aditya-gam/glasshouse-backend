@@ -241,7 +241,9 @@ class Attribute(Base):
 class Run(_UuidPk, _Timestamped, Base):
     __tablename__ = "runs"
     __table_args__ = (
-        CheckConstraint("type IN ('attack','eval','remediation')", name="ck_runs_type"),
+        CheckConstraint(
+            "type IN ('attack','eval','remediation','ingestion','export')", name="ck_runs_type"
+        ),
     )
 
     profile_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("profiles.id", ondelete="CASCADE"))

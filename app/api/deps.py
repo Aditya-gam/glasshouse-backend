@@ -25,6 +25,8 @@ from app.db.session import app_engine
 from app.db.session import engine as owner_engine
 from app.gateway.client import GatewayClient
 from app.repositories.users import get_user_id_by_clerk_id
+from app.storage.base import ObjectStore
+from app.storage.s3 import default_object_store
 
 _bearer = HTTPBearer(auto_error=False, description="Clerk session JWT")
 
@@ -86,6 +88,11 @@ def get_master_key() -> str:
 def get_gateway_client() -> GatewayClient:
     """The model egress (Ollama for the tracer; M1.5 → LiteLLM Proxy)."""
     return GatewayClient()
+
+
+def get_object_store() -> ObjectStore:
+    """The encrypted-object store (overridden in tests with the container's store)."""
+    return default_object_store()
 
 
 async def get_arq_pool(request: Request) -> ArqRedis:

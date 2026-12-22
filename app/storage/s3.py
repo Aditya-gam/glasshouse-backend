@@ -8,13 +8,14 @@ means an empty store, not an error. Never logs object contents or keys.
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from functools import lru_cache
 from typing import Any
 
 from aiobotocore.session import get_session
 from botocore.config import Config
 from botocore.exceptions import ClientError
 
-from app.core.config import StorageSettings
+from app.core.config import StorageSettings, get_storage_settings
 from app.storage.base import ObjectDeleteFailed, ObjectNotFound
 
 _NO_SUCH_KEY = "NoSuchKey"
@@ -116,3 +117,9 @@ class S3ObjectStore:
                     raise
         if failed:
             raise ObjectDeleteFailed(f"{failed} object(s) could not be deleted")
+
+
+@lru_cache(maxsize=1)
+def default_object_store() -> S3ObjectStore:
+    """The process-wide store, shared by the API and the workers."""
+    return S3ObjectStore(get_storage_settings())
