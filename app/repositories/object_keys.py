@@ -17,6 +17,30 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 _NO_DATA_FOUND = "P0002"  # PL/pgSQL 'no_data_found' — decrypt_field raises it when the DEK is gone
 
 
+def _object_write_lock(owner_user_id: UUID) -> dict[str, str]:
+    """One advisory lock per user: shared by object writes, taken exclusively by erasure.
+
+    Advisory because the app role has no privilege to lock the `users` or `data_keys` row itself.
+    """
+    return {"key": f"object-write:{owner_user_id}"}
+
+
+async def allow_object_write(conn: AsyncConnection, owner_user_id: UUID) -> None:
+    """Hold off the owner's erasure until this transaction ends; waits if one is under way."""
+    await conn.execute(
+        text("SELECT pg_advisory_xact_lock_shared(hashtextextended(:key, 0))"),
+        _object_write_lock(owner_user_id),
+    )
+
+
+async def block_object_writes(conn: AsyncConnection, owner_user_id: UUID) -> None:
+    """Wait for the owner's object writes to end, then block new ones for this transaction."""
+    await conn.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+        _object_write_lock(owner_user_id),
+    )
+
+
 async def wrap_object_key(
     conn: AsyncConnection, *, owner_user_id: UUID, key_b64: str, master_key: str
 ) -> bytes:

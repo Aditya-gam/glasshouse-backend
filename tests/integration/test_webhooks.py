@@ -17,10 +17,11 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from testcontainers.postgres import PostgresContainer
 
 from alembic import command
-from app.api.deps import get_owner_engine
+from app.api.deps import get_object_store, get_owner_engine
 from app.core.config import get_auth_settings, get_database_settings
 from app.main import app
 from app.services.webhooks import WebhookError, verify_clerk_webhook
+from app.storage.s3 import S3ObjectStore
 
 _SECRET = "whsec_" + base64.b64encode(b"0123456789abcdef0123456789abcdef").decode()
 
@@ -75,13 +76,14 @@ def webhook_container() -> Iterator[PostgresContainer]:
 
 @pytest_asyncio.fixture
 async def client_and_engine(
-    webhook_container: PostgresContainer,
+    webhook_container: PostgresContainer, object_store: S3ObjectStore
 ) -> AsyncIterator[tuple[AsyncClient, AsyncEngine]]:
     engine = create_async_engine(webhook_container.get_connection_url(driver="asyncpg"))
     # clean the users mirror between tests
     async with engine.begin() as conn:
         await conn.execute(text("DELETE FROM users"))
     app.dependency_overrides[get_owner_engine] = lambda: engine
+    app.dependency_overrides[get_object_store] = lambda: object_store
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as test_client:
         yield test_client, engine
     app.dependency_overrides.clear()

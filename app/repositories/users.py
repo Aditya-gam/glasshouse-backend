@@ -1,4 +1,4 @@
-"""Data access for `users` — the RLS anchor lookup used during authentication."""
+"""Data access for `users` — the authentication lookup, the Clerk mirror, and erasure."""
 
 from uuid import UUID
 
@@ -20,7 +20,7 @@ async def get_user_id_by_clerk_id(conn: AsyncConnection, clerk_user_id: str) -> 
 
 
 async def upsert_user(conn: AsyncConnection, clerk_user_id: str, email: str | None) -> None:
-    """Insert or update the users mirror for a Clerk subject (idempotent)."""
+    """Create the users mirror for a new Clerk subject; repeats update it (idempotent)."""
     await conn.execute(
         text(
             "INSERT INTO users (clerk_user_id, email) VALUES (:cid, :email) "
@@ -30,12 +30,52 @@ async def upsert_user(conn: AsyncConnection, clerk_user_id: str, email: str | No
     )
 
 
-async def delete_user_by_clerk_id(conn: AsyncConnection, clerk_user_id: str) -> None:
-    """Delete the user; FK cascades drop owned rows + the DEK (crypto-shred). Idempotent."""
+async def update_user_email(conn: AsyncConnection, clerk_user_id: str, email: str | None) -> None:
+    """Update an existing user's email; never creates a row, so it can't revive an erased user."""
     await conn.execute(
-        text("DELETE FROM users WHERE clerk_user_id = :cid"),
-        {"cid": clerk_user_id},
+        text("UPDATE users SET email = :email WHERE clerk_user_id = :cid"),
+        {"cid": clerk_user_id, "email": email},
     )
+
+
+async def lock_account(conn: AsyncConnection, user_id: UUID, *, wait_ms: int) -> bool:
+    """Lock the user, their profiles and runs against every other writer; False if no such user.
+
+    `wait_ms` bounds each lock wait, here and later in the transaction. Runs come first because a
+    job locks its run and only then writes rows that need the profile: taking the profile first
+    would deadlock with it. They are locked again at the end to catch a run that was committed while
+    this was waiting for the profile.
+    """
+    await conn.execute(
+        text("SELECT set_config('lock_timeout', :wait, true)"), {"wait": f"{wait_ms}ms"}
+    )
+    await _lock_runs(conn, user_id)
+    user = await conn.execute(
+        text("SELECT 1 FROM users WHERE id = :uid FOR UPDATE"), {"uid": user_id}
+    )
+    if user.first() is None:
+        return False
+    await conn.execute(
+        text("SELECT 1 FROM profiles WHERE user_id = :uid FOR UPDATE"), {"uid": user_id}
+    )
+    await _lock_runs(conn, user_id)
+    return True
+
+
+async def _lock_runs(conn: AsyncConnection, user_id: UUID) -> None:
+    await conn.execute(
+        text(
+            "SELECT 1 FROM runs WHERE profile_id IN "
+            "(SELECT id FROM profiles WHERE user_id = :uid) FOR UPDATE"
+        ),
+        {"uid": user_id},
+    )
+
+
+async def delete_user(conn: AsyncConnection, user_id: UUID) -> None:
+    """Delete the user; the cascade drops every owned row + the DEK. `audit_log` rows stay, with a
+    null `user_id`. Call through `services/erasure`, which also deletes the objects."""
+    await conn.execute(text("DELETE FROM users WHERE id = :uid"), {"uid": user_id})
 
 
 async def ensure_user(conn: AsyncConnection, user_id: UUID) -> None:

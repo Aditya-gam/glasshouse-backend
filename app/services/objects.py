@@ -36,6 +36,10 @@ class StoredObject:
     wrapped_key: bytes
 
 
+def _user_prefix(owner_user_id: UUID) -> str:
+    return f"u/{owner_user_id}/"
+
+
 async def put_object(
     conn: AsyncConnection,
     store: ObjectStore,
@@ -48,13 +52,15 @@ async def put_object(
     """Encrypt `data` under a fresh key, store the ciphertext, and wrap the key under the DEK.
 
     The stored blob is `nonce + ciphertext + tag` (GCM); the plaintext never reaches the store. The
-    key is wrapped before the upload, so a user without a DEK fails with nothing stored.
+    key is wrapped before the upload, so a user without a DEK fails with nothing stored. The owner's
+    erasure waits for `conn`'s transaction, so it can't miss an object that is still uploading.
     """
     object_key = AESGCM.generate_key(bit_length=_KEY_BITS)
     nonce = os.urandom(_NONCE_BYTES)
     blob = nonce + AESGCM(object_key).encrypt(nonce, data, None)
     segment = f"{prefix}/" if prefix else ""
-    key_path = f"u/{owner_user_id}/{segment}{uuid4()}"
+    key_path = f"{_user_prefix(owner_user_id)}{segment}{uuid4()}"
+    await object_keys.allow_object_write(conn, owner_user_id)
     wrapped_key = await object_keys.wrap_object_key(
         conn,
         owner_user_id=owner_user_id,
@@ -94,3 +100,8 @@ async def get_object(
 async def delete_object(store: ObjectStore, *, key_path: str) -> None:
     """Delete one stored object (the wrapped key is dropped by the caller with its row)."""
     await store.delete(key_path)
+
+
+async def delete_user_objects(store: ObjectStore, *, owner_user_id: UUID) -> None:
+    """Delete everything the user has stored; raises if any object survives."""
+    await store.delete_prefix(_user_prefix(owner_user_id))

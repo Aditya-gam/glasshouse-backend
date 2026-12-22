@@ -45,20 +45,16 @@ def get_owner_engine() -> AsyncEngine:
     return owner_engine
 
 
-async def _resolve_user(engine: AsyncEngine, clerk_user_id: str) -> UUID:
-    async with engine.connect() as conn:
-        user_id = await get_user_id_by_clerk_id(conn, clerk_user_id)
-    if user_id is None:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="unknown user")
-    return user_id
-
-
-async def get_current_user(
+async def find_current_user(
     engine: Annotated[AsyncEngine, Depends(get_owner_engine)],
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)] = None,
     x_dev_user_id: Annotated[UUID | None, Header()] = None,
-) -> UUID:
-    """Resolve the request's user — Clerk Bearer JWT, with the dev header as a non-prod fallback."""
+) -> UUID | None:
+    """Resolve the request's user — Clerk Bearer JWT, with the dev header as a non-prod fallback.
+
+    None when the token is valid but the user has no row: not mirrored yet, or already erased. Only
+    account deletion treats that as success; everything else uses `get_current_user`.
+    """
     if credentials is not None:
         try:
             claims = clerk.verify_token(credentials.credentials)
@@ -66,13 +62,23 @@ async def get_current_user(
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED, detail="invalid token"
             ) from None
-        return await _resolve_user(engine, claims.clerk_user_id)
+        async with engine.connect() as conn:
+            return await get_user_id_by_clerk_id(conn, claims.clerk_user_id)
 
     if get_app_settings().environment in _DEV_AUTH_ENVIRONMENTS and x_dev_user_id is not None:
         return x_dev_user_id
     raise HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED, detail="missing or invalid credentials"
     )
+
+
+async def get_current_user(
+    user_id: Annotated[UUID | None, Depends(find_current_user)],
+) -> UUID:
+    """The request's user; 401 if they have no row."""
+    if user_id is None:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="unknown user")
+    return user_id
 
 
 def get_master_key() -> str:
