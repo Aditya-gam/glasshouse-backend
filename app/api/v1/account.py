@@ -1,9 +1,9 @@
 """Account endpoints — data-subject rights + consent.
 
-Contract-first stubs (write-paths WC): the final DTOs + route signatures are frozen here so the
-frontend can generate its client; the services land in W1 (consent + account read), W3 (erasure),
-W4 (retention), W5 (export). Consent grant/revoke writes an audit event (W1); erasure is synchronous
-and returns 204 (write-paths D5); export is a run with an owner-only expiring download (D2/W5).
+The account read and consent grant/revoke are live (W1); each consent change writes an audit event.
+The rest are contract-first stubs (write-paths WC) whose DTOs + signatures are frozen for the
+frontend client: W3 (erasure — synchronous, 204, D5), W4 (retention), W5 (export — a run with an
+owner-only expiring download, D2).
 """
 
 from typing import Annotated
@@ -11,49 +11,95 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, status
 from fastapi.responses import StreamingResponse
+from sqlalchemy.ext.asyncio import AsyncConnection
 
-from app.api.deps import get_current_user
+from app.api.deps import get_current_user, get_scoped_session
 from app.api.errors import NotImplementedYet
 from app.api.v1.schemas import (
     AccountRead,
+    ConnectedAccountRead,
     ConsentGrant,
     ConsentPurpose,
+    ConsentRead,
+    ConsentState,
     Problem,
     RetentionUpdate,
     RunAccepted,
 )
+from app.core.config import get_consent_settings
+from app.repositories import connected_accounts as connected_accounts_repo
+from app.repositories import consents as consents_repo
+from app.services import consent as consent_service
 
 router = APIRouter(prefix="/v1/account", tags=["account"])
 
-_NOT_YET = "account write paths land in M5.W (W1/W3/W4/W5)"
-# A grant whose policy_version is not the current one is refused (W1); documented on the route now.
+_NOT_YET = "account write paths land in M5.W (W3/W4/W5)"
+# A grant whose policy_version is not the current one is refused.
 _PROBLEM = {"model": Problem, "content": {"application/problem+json": {}}}
+
+# scope="function" commits BEFORE the response is sent. The default ("request") commits after it, so
+# a client could hold a 204 for a revoke that is not in force yet, or that then fails to commit.
+_ScopedSession = Annotated[AsyncConnection, Depends(get_scoped_session, scope="function")]
+
+
+def _consent_state(consent: consents_repo.ActiveConsent | None) -> ConsentState:
+    if consent is None:
+        return ConsentState(granted=False)
+    return ConsentState(
+        granted=True, policy_version=consent.policy_version, granted_at=consent.granted_at
+    )
+
+
+async def _read_account(conn: AsyncConnection, user_id: UUID) -> AccountRead:
+    active = {c.purpose: c for c in await consents_repo.list_active_consents(conn, user_id)}
+    accounts = await connected_accounts_repo.list_connected_accounts(conn, user_id)
+    return AccountRead(
+        consents=ConsentRead(
+            self_audit=_consent_state(active.get("self_audit")),
+            art9_inference=_consent_state(active.get("art9_inference")),
+            decoy=_consent_state(active.get("decoy")),
+        ),
+        retention="retain",  # the only behaviour until W4 adds users.retention
+        connected_accounts=[
+            ConnectedAccountRead(id=a.id, platform=a.platform, status=a.status) for a in accounts
+        ],
+        current_policy_version=get_consent_settings().current_policy_version,
+    )
 
 
 @router.get("")
-async def get_account(user_id: Annotated[UUID, Depends(get_current_user)]) -> AccountRead:
+async def get_account(
+    user_id: Annotated[UUID, Depends(get_current_user)], conn: _ScopedSession
+) -> AccountRead:
     """Consents (one state per purpose) + retention setting + linked accounts."""
-    raise NotImplementedYet(_NOT_YET)
+    return await _read_account(conn, user_id)
 
 
 @router.post("/consents", responses={status.HTTP_409_CONFLICT: _PROBLEM})
 async def grant_consent(
-    body: ConsentGrant, user_id: Annotated[UUID, Depends(get_current_user)]
+    body: ConsentGrant,
+    user_id: Annotated[UUID, Depends(get_current_user)],
+    conn: _ScopedSession,
 ) -> AccountRead:
     """Grant one consent purpose for the current policy version; returns the updated account.
 
     409 if `body.policy_version` is not the account's `current_policy_version` (a grant made against
     a stale screen), so the consent records the exact text the user agreed to. Audit event (W1).
     """
-    raise NotImplementedYet(_NOT_YET)
+    await consent_service.grant_consent(
+        conn, user_id, body.purpose, policy_version=body.policy_version
+    )
+    return await _read_account(conn, user_id)
 
 
 @router.delete("/consents/{purpose}", status_code=status.HTTP_204_NO_CONTENT)
 async def revoke_consent(
-    purpose: ConsentPurpose, user_id: Annotated[UUID, Depends(get_current_user)]
+    purpose: ConsentPurpose,
+    user_id: Annotated[UUID, Depends(get_current_user)],
+    conn: _ScopedSession,
 ) -> None:
     """Revoke one consent purpose (immediate; stops processing, does not delete data)."""
-    raise NotImplementedYet(_NOT_YET)
+    await consent_service.revoke_consent(conn, user_id, purpose)
 
 
 @router.put("/retention")

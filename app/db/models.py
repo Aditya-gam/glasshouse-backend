@@ -18,6 +18,7 @@ from sqlalchemy import (
     CheckConstraint,
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     LargeBinary,
     Numeric,
@@ -103,6 +104,16 @@ class DataKey(_Timestamped, Base):
 
 class Consent(_UuidPk, Base):
     __tablename__ = "consents"
+    __table_args__ = (
+        # At most one non-revoked consent per purpose; revoked rows stay as the record.
+        Index(
+            "uq_consents_active",
+            "user_id",
+            "purpose",
+            unique=True,
+            postgresql_where=text("revoked_at IS NULL"),
+        ),
+    )
 
     user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
     purpose: Mapped[str] = mapped_column(Text)

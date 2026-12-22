@@ -8,7 +8,7 @@ Gateway settings move under pydantic-settings with the M1.5 gateway rebuild.
 from functools import lru_cache
 from typing import Annotated
 
-from pydantic import field_validator
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 _ENV = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
@@ -59,6 +59,18 @@ class AuthSettings(BaseSettings):
     clerk_issuer: str | None = None
     clerk_audience: str | None = None
     clerk_webhook_secret: str | None = None
+
+
+class ConsentSettings(BaseSettings):
+    """The consent policy version a grant must cite (write-paths D4).
+
+    Changes only together with new policy text in the frontend (`lib/consent/policy.ts`), so a
+    stored `policy_version` always names the words the user was shown.
+    """
+
+    model_config = _ENV
+
+    current_policy_version: str = Field(default="2026-10-12", min_length=1)
 
 
 class CorsSettings(BaseSettings):
@@ -147,6 +159,11 @@ def get_crypto_settings() -> CryptoSettings:
 @lru_cache
 def get_auth_settings() -> AuthSettings:
     return AuthSettings()
+
+
+@lru_cache
+def get_consent_settings() -> ConsentSettings:
+    return ConsentSettings()
 
 
 @lru_cache
