@@ -29,7 +29,7 @@ from app.services.occupation import GatewayOccupationJudge
 
 
 async def _run(limit: int | None) -> None:
-    engine = create_async_engine(get_database_settings().database_url)
+    engine = create_async_engine(get_database_settings().database_url, hide_parameters=True)
     gateway = GatewayClient()
     try:
         async with engine.connect() as conn, conn.begin():

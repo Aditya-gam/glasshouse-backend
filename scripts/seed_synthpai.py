@@ -44,7 +44,7 @@ def _load_personas(limit: int | None) -> list[SynthPaiPersona]:
 
 
 async def _seed(personas: list[SynthPaiPersona]) -> None:
-    engine = create_async_engine(get_database_settings().database_url)
+    engine = create_async_engine(get_database_settings().database_url, hide_parameters=True)
     try:
         async with engine.connect() as conn, conn.begin():
             result = await seed_synthpai(
