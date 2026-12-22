@@ -78,6 +78,24 @@ async def get_run_by_idempotency_key(conn: AsyncConnection, idempotency_key: str
     return _to_run_row(row)
 
 
+async def get_active_run(
+    conn: AsyncConnection, profile_id: UUID, *, run_type: str
+) -> RunRow | None:
+    """The profile's newest queued or running run of one type (RLS-scoped), or None."""
+    result = await conn.execute(
+        text(
+            "SELECT id, profile_id, type, status, engine_version, created_at, finished_at "
+            "FROM runs WHERE profile_id = :profile_id AND type = :type "
+            "AND status IN ('queued', 'running') ORDER BY created_at DESC, id DESC LIMIT 1"
+        ),
+        {"profile_id": profile_id, "type": run_type},
+    )
+    row = result.first()
+    if row is None:
+        return None
+    return _to_run_row(row)
+
+
 async def set_run_status_where(
     conn: AsyncConnection,
     run_id: UUID,

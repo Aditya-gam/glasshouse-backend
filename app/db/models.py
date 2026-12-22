@@ -333,6 +333,20 @@ class InferenceFeedback(_UuidPk, _Timestamped, Base):
     confirmed: Mapped[bool] = mapped_column(Boolean)
 
 
+class ExportBundle(_Timestamped, Base):
+    __tablename__ = "export_bundles"
+    # A finished data export: where the encrypted bundle is and until when it can be downloaded.
+
+    run_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("runs.id", ondelete="CASCADE"), primary_key=True
+    )
+    owner_user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    object_ref: Mapped[str] = mapped_column(Text)
+    wrapped_key: Mapped[bytes] = mapped_column(LargeBinary)
+    includes_special_category: Mapped[bool] = mapped_column(Boolean)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
 class RunMetric(_UuidPk, _Timestamped, Base):
     __tablename__ = "run_metrics"
 

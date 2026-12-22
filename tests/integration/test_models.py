@@ -34,6 +34,7 @@ _EXPECTED_TABLES = {
     "inference_candidates",
     "inference_evidence",
     "inference_feedback",
+    "export_bundles",
     "run_metrics",
     "eval_labels",
     "eval_results",

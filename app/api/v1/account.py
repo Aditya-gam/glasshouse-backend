@@ -1,20 +1,30 @@
 """Account endpoints — data-subject rights + consent.
 
-The account read and consent grant/revoke are live (W1); each consent change writes an audit event.
-The rest are contract-first stubs (write-paths WC) whose DTOs + signatures are frozen for the
-frontend client: W3 (erasure — synchronous, 204, D5), W4 (retention), W5 (export — a run with an
-owner-only expiring download, D2).
+The account read, consent grant/revoke (W1) and the data export (W5 — a run with an owner-only
+expiring download, D2) are live; each consent change and each export writes an audit event. The rest
+are contract-first stubs (write-paths WC) whose DTOs + signatures are frozen for the frontend
+client: W3 (erasure — synchronous, 204, D5) and W4 (retention).
 """
 
+from collections.abc import AsyncIterator
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, status
+from arq.connections import ArqRedis
+from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import StreamingResponse
-from sqlalchemy.ext.asyncio import AsyncConnection
+from redis.exceptions import RedisError
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
-from app.api.deps import get_current_user, get_scoped_session
-from app.api.errors import NotImplementedYet
+from app.api.deps import (
+    get_app_engine,
+    get_arq_pool,
+    get_current_user,
+    get_master_key,
+    get_object_store,
+    get_scoped_session,
+)
+from app.api.errors import NotFound, NotImplementedYet
 from app.api.v1.schemas import (
     AccountRead,
     ConnectedAccountRead,
@@ -30,10 +40,13 @@ from app.core.config import get_consent_settings
 from app.repositories import connected_accounts as connected_accounts_repo
 from app.repositories import consents as consents_repo
 from app.services import consent as consent_service
+from app.services import export as export_service
+from app.storage.base import ObjectStore
 
 router = APIRouter(prefix="/v1/account", tags=["account"])
 
-_NOT_YET = "account write paths land in M5.W (W3/W4/W5)"
+_NOT_YET = "account write paths land in M5.W (W3/W4)"
+_CHUNK_BYTES = 64 * 1024
 # A grant whose policy_version is not the current one is refused.
 _PROBLEM = {"model": Problem, "content": {"application/problem+json": {}}}
 
@@ -111,9 +124,26 @@ async def set_retention(
 
 
 @router.post("/export", status_code=status.HTTP_202_ACCEPTED)
-async def export_account(user_id: Annotated[UUID, Depends(get_current_user)]) -> RunAccepted:
+async def export_account(
+    user_id: Annotated[UUID, Depends(get_current_user)],
+    engine: Annotated[AsyncEngine, Depends(get_app_engine)],
+    pool: Annotated[ArqRedis, Depends(get_arq_pool)],
+) -> RunAccepted:
     """DSAR export → an `export` run (202 + run_id); poll it, then GET the download below."""
-    raise NotImplementedYet(_NOT_YET)
+    run_id, run_status = await export_service.request_export(engine, user_id)
+    # Only after that commit: a worker that picks the job up first would find no run and drop it.
+    try:
+        await pool.enqueue_job("export_run", str(run_id), str(user_id), _job_id=f"export:{run_id}")
+    except (RedisError, OSError) as exc:  # the run stays queued; the next request enqueues it again
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="queue unavailable"
+        ) from exc
+    return RunAccepted(run_id=run_id, status=run_status)
+
+
+async def _chunks(data: bytes) -> AsyncIterator[bytes]:
+    for start in range(0, len(data), _CHUNK_BYTES):
+        yield data[start : start + _CHUNK_BYTES]
 
 
 @router.get(
@@ -127,10 +157,28 @@ async def export_account(user_id: Annotated[UUID, Depends(get_current_user)]) ->
     },
 )
 async def download_export(
-    run_id: UUID, user_id: Annotated[UUID, Depends(get_current_user)]
+    run_id: UUID,
+    user_id: Annotated[UUID, Depends(get_current_user)],
+    conn: _ScopedSession,
+    store: Annotated[ObjectStore, Depends(get_object_store)],
+    master_key: Annotated[str, Depends(get_master_key)],
 ) -> StreamingResponse:
     """Owner-only, expiring download of a finished export run's bundle; 404 otherwise."""
-    raise NotImplementedYet(_NOT_YET)
+    # Read in full before the first byte is sent: AES-GCM proves the bundle intact only at its end.
+    bundle = await export_service.open_bundle(
+        conn, store, run_id=run_id, user_id=user_id, master_key=master_key
+    )
+    if bundle is None:
+        raise NotFound("export not found")
+    return StreamingResponse(
+        _chunks(bundle),
+        media_type="application/octet-stream",
+        headers={
+            "Content-Disposition": 'attachment; filename="glasshouse-export.zip"',
+            "Content-Length": str(len(bundle)),
+            "Cache-Control": "no-store",
+        },
+    )
 
 
 @router.delete("", status_code=status.HTTP_204_NO_CONTENT)

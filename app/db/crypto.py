@@ -50,3 +50,17 @@ async def has_user_dek(conn: AsyncConnection, user_id: UUID) -> bool:
         {"uid": user_id},
     )
     return result.first() is not None
+
+
+async def ensure_user_dek(conn: AsyncConnection, user_id: UUID, master_key: str) -> None:
+    """Create the user's wrapped DEK unless it exists. Privileged — run on an owner connection.
+
+    The lock makes concurrent first uses (an upload and an export) safe: the second one waits, then
+    sees the key. It is transaction-scoped, so call this inside a transaction.
+    """
+    await conn.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(CAST(:uid AS text), 0))"),
+        {"uid": str(user_id)},
+    )
+    if not await has_user_dek(conn, user_id):
+        await provision_user_dek(conn, user_id, master_key)
