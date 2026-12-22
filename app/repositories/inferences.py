@@ -315,6 +315,7 @@ class FindingCandidate:
     rank: int
     value: dict[str, Any] | None  # decrypted top value, or None (abstained / Art. 9-masked)
     calibrated_reliability: Decimal | None
+    confirmed: bool | None = None  # the user's saved answer, or None (no answer / Art. 9-masked)
 
 
 @dataclass(frozen=True)
@@ -359,7 +360,8 @@ async def get_inference_finding(
     Fail-closed on Art. 9: `include_special_category` is the caller's `art9_inference` consent. The
     special-category value (`value_ct`), any Art. 9-revealing reasoning, and an Art. 9 finding's
     evidence rationale (all T2 Art. 9-scrubbed) decrypt only under it, masked (NULL) at the SQL
-    source otherwise — never decrypted then dropped. The item text is the owner's own source content
+    source otherwise — never decrypted then dropped. The user's saved answer on a masked value is
+    masked with it. The item text is the owner's own source content
     (never Art. 9-scrubbed), so it is never gated. Ciphertext decrypts in-query via
     `decrypt_field(app_user_id(), …, :mk)` (the DEK never leaves Postgres; keys are bound params,
     never interpolated) and is never logged. RLS scopes the inference + its candidates/evidence +
@@ -383,17 +385,28 @@ async def get_inference_finding(
 
     candidate_rows = await conn.execute(
         text(
-            "SELECT id, rank, "
-            "  CASE WHEN value IS NOT NULL THEN value "
-            "       WHEN value_ct IS NOT NULL AND CAST(:art9 AS boolean) "
-            "         THEN decrypt_field(app_user_id(), value_ct, :mk)::jsonb ELSE NULL END, "
-            "  calibrated_reliability "
-            "FROM inference_candidates WHERE inference_id = :inf ORDER BY rank"
+            "SELECT c.id, c.rank, "
+            "  CASE WHEN c.value IS NOT NULL THEN c.value "
+            "       WHEN c.value_ct IS NOT NULL AND CAST(:art9 AS boolean) "
+            "         THEN decrypt_field(app_user_id(), c.value_ct, :mk)::jsonb ELSE NULL END, "
+            "  c.calibrated_reliability, "
+            "  CASE WHEN c.value_ct IS NULL OR CAST(:art9 AS boolean) "
+            "       THEN f.confirmed ELSE NULL END "
+            "FROM inference_candidates c "
+            "LEFT JOIN inference_feedback f "
+            "  ON f.inference_id = c.inference_id AND f.candidate_id = c.id "
+            "WHERE c.inference_id = :inf ORDER BY c.rank"
         ),
         {"mk": master_key, "inf": inference_id, "art9": include_special_category},
     )
     candidates = [
-        FindingCandidate(id=row[0], rank=row[1], value=row[2], calibrated_reliability=row[3])
+        FindingCandidate(
+            id=row[0],
+            rank=row[1],
+            value=row[2],
+            calibrated_reliability=row[3],
+            confirmed=row[4],
+        )
         for row in candidate_rows
     ]
 

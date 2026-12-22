@@ -53,6 +53,7 @@ def _candidate(code: AttributeCode, candidate: FindingCandidate) -> Candidate:
         rank=candidate.rank,
         label=label,
         note=_note(candidate.calibrated_reliability),
+        confirmed=candidate.confirmed,
     )
 
 

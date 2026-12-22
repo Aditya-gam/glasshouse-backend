@@ -399,6 +399,17 @@
       },
       "Candidate": {
         "properties": {
+          "confirmed": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Confirmed"
+          },
           "id": {
             "title": "Id",
             "type": "string"

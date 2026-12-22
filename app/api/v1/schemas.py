@@ -103,6 +103,8 @@ class Candidate(ApiModel):
     rank: int
     label: str
     note: str
+    # the user's saved answer: true = confirmed, false = denied, null = none (or masked, Art. 9)
+    confirmed: bool | None = None
 
 
 class BBox(ApiModel):

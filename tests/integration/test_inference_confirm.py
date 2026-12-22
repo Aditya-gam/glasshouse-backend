@@ -1,4 +1,4 @@
-"""Integration (W6): POST /v1/inferences/{id}/confirm — the user's verdict on one candidate.
+"""Integration (W6): POST /v1/inferences/{id}/confirm, and reading the answer back on the detail.
 
 Real Alembic schema, app role + RLS. Covers the upsert, the uniform 404 (another user's inference,
 an unknown one, a candidate of a different inference), that a special-category value never enters
@@ -75,7 +75,10 @@ async def app_engine(confirm_container: PostgresContainer) -> AsyncIterator[Asyn
 
 
 @pytest_asyncio.fixture
-async def client(app_engine: AsyncEngine) -> AsyncIterator[AsyncClient]:
+async def client(
+    app_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> AsyncIterator[AsyncClient]:
+    monkeypatch.setattr("app.api.v1.inferences.get_master_key", lambda: _MASTER_KEY)
     app.dependency_overrides[get_app_engine] = lambda: app_engine
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as test_client:
         yield test_client
@@ -94,7 +97,7 @@ async def _seed_user(owner_engine: AsyncEngine) -> uuid.UUID:
 async def _seed_inference(
     app_engine: AsyncEngine, user_id: uuid.UUID, *, attribute: str = "location"
 ) -> tuple[uuid.UUID, uuid.UUID]:
-    """One inference with one candidate; returns (inference_id, candidate_id)."""
+    """One inference with two ranked candidates; returns (inference_id, top candidate_id)."""
     is_art9 = attribute == "birthplace"
     async with app_engine.connect() as conn, conn.begin():
         await set_rls_context(conn, user_id)
@@ -114,18 +117,52 @@ async def _seed_inference(
             reasoning_reveals_art9=is_art9,
             master_key=_MASTER_KEY,
         )
-        candidate_id = await inferences_repo.insert_candidate(
-            conn,
-            inference_id=inference_id,
-            rank=1,
-            value_json=_DAMASCUS.model_dump_json(),
-            raw_confidence=0.9,
-            confidence_source="self_consistency",
-            owner_user_id=user_id,
-            is_art9=is_art9,
-            master_key=_MASTER_KEY,
+        top_id, _ = [
+            await inferences_repo.insert_candidate(
+                conn,
+                inference_id=inference_id,
+                rank=rank,
+                value_json=_DAMASCUS.model_dump_json(),
+                raw_confidence=0.9,
+                confidence_source="self_consistency",
+                owner_user_id=user_id,
+                is_art9=is_art9,
+                master_key=_MASTER_KEY,
+            )
+            for rank in (1, 2)
+        ]
+    return inference_id, top_id
+
+
+async def _grant_art9(owner_engine: AsyncEngine, user_id: uuid.UUID) -> None:
+    async with owner_engine.begin() as conn:
+        await conn.execute(
+            text(
+                "INSERT INTO consents (user_id, purpose, special_category, policy_version) "
+                "VALUES (:u, 'art9_inference', true, 'v1')"
+            ),
+            {"u": user_id},
         )
-    return inference_id, candidate_id
+
+
+async def _revoke_art9(owner_engine: AsyncEngine, user_id: uuid.UUID) -> None:
+    async with owner_engine.begin() as conn:
+        await conn.execute(
+            text(
+                "UPDATE consents SET revoked_at = now() "
+                "WHERE user_id = :u AND purpose = 'art9_inference'"
+            ),
+            {"u": user_id},
+        )
+
+
+async def _read_candidates(
+    client: AsyncClient, user_id: uuid.UUID, inference_id: uuid.UUID
+) -> list[tuple[str, bool | None]]:
+    """(label, confirmed) per ranked candidate, as the detail read returns them."""
+    resp = await client.get(f"/v1/inferences/{inference_id}", headers=_headers(user_id))
+    assert resp.status_code == 200
+    return [(c["label"], c["confirmed"]) for c in resp.json()["candidates"]]
 
 
 async def _feedback(owner_engine: AsyncEngine, *inference_ids: uuid.UUID) -> list[Row[Any]]:
@@ -166,6 +203,69 @@ async def test_first_call_inserts_and_the_second_updates_the_same_row(
     assert second.json() == {**ids, "confirmed": False}
     assert (inserted.candidate_id, inserted.confirmed) == (candidate_id, True)
     assert (updated.id, updated.confirmed) == (inserted.id, False)
+
+
+async def test_detail_returns_the_saved_answer(
+    client: AsyncClient, owner_engine: AsyncEngine, app_engine: AsyncEngine
+) -> None:
+    user_id = await _seed_user(owner_engine)
+    inference_id, candidate_id = await _seed_inference(app_engine, user_id)
+    url = f"/v1/inferences/{inference_id}/confirm"
+
+    seen = [await _read_candidates(client, user_id, inference_id)]
+    for confirmed in (True, False):
+        await client.post(
+            url, json=_body(candidate_id, confirmed=confirmed), headers=_headers(user_id)
+        )
+        seen.append(await _read_candidates(client, user_id, inference_id))
+
+    # only the answered candidate changes; its unanswered sibling stays null throughout
+    assert [[confirmed for _, confirmed in candidates] for candidates in seen] == [
+        [None, None],
+        [True, None],
+        [False, None],
+    ]
+
+
+async def test_another_user_never_sees_the_answer(
+    client: AsyncClient, owner_engine: AsyncEngine, app_engine: AsyncEngine
+) -> None:
+    owner, other = await _seed_user(owner_engine), await _seed_user(owner_engine)
+    inference_id, candidate_id = await _seed_inference(app_engine, owner)
+    others_inference_id, _ = await _seed_inference(app_engine, other)
+    await client.post(
+        f"/v1/inferences/{inference_id}/confirm", json=_body(candidate_id), headers=_headers(owner)
+    )
+
+    foreign = await client.get(f"/v1/inferences/{inference_id}", headers=_headers(other))
+    own = await _read_candidates(client, other, others_inference_id)
+
+    assert foreign.status_code == 404
+    assert "confirmed" not in foreign.text
+    assert [confirmed for _, confirmed in own] == [None, None]
+
+
+async def test_answer_on_a_special_category_value_is_masked_with_the_value(
+    client: AsyncClient, owner_engine: AsyncEngine, app_engine: AsyncEngine
+) -> None:
+    user_id = await _seed_user(owner_engine)
+    inference_id, candidate_id = await _seed_inference(app_engine, user_id, attribute="birthplace")
+    await _grant_art9(owner_engine, user_id)
+    await client.post(
+        f"/v1/inferences/{inference_id}/confirm",
+        json=_body(candidate_id),
+        headers=_headers(user_id),
+    )
+
+    with_consent = await _read_candidates(client, user_id, inference_id)
+    await _revoke_art9(owner_engine, user_id)
+    revoked = await _read_candidates(client, user_id, inference_id)
+    await _grant_art9(owner_engine, user_id)
+    granted_again = await _read_candidates(client, user_id, inference_id)
+
+    assert with_consent == [("Damascus, Syria", True), ("Damascus, Syria", None)]
+    assert revoked == [("", None), ("", None)]
+    assert granted_again == with_consent  # masked, not lost
 
 
 async def test_another_users_inference_is_indistinguishable_from_a_missing_one(
