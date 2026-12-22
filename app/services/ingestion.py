@@ -5,9 +5,11 @@ third-party drop (rule 5). Encrypt + `content_hmac` dedupe + embed + persist (M1
 after this returns. No content is logged (rule 1).
 """
 
+import asyncio
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from itertools import batched
 from uuid import UUID
 
 import py3langid as langid
@@ -19,6 +21,8 @@ from app.repositories import import_sources as import_sources_repo
 from app.repositories import items as items_repo
 from app.repositories import profiles as profiles_repo
 from app.retrieval.embedder import Embedder
+
+_EMBED_BATCH = 256  # items held as vectors at once
 
 
 def _offset_label(dt: datetime) -> str | None:
@@ -50,13 +54,21 @@ def _detect_lang(text: str) -> str:
     return str(code)
 
 
+def _storable(text: str) -> str:
+    """Text Postgres accepts: no NUL characters, and no half of a surrogate pair (a cut emoji).
+
+    Exports contain both, and one such character would otherwise fail the whole import.
+    """
+    return text.replace("\x00", "").encode("utf-8", "replace").decode("utf-8")
+
+
 def normalize(record: ParsedTextRecord, *, platform: Platform) -> CanonicalTextItem | None:
     """Normalize one parsed record to a canonical item, or None if it has no content.
 
     Strips surrounding whitespace, resolves the timestamp to UTC (keeping the original zone),
     and detects the language when the source didn't declare one.
     """
-    text = record.text.strip()
+    text = _storable(record.text).strip()
     if not text:
         return None
     posted_at, original_tz = _to_utc(record.posted_at)
@@ -80,11 +92,41 @@ def drop_third_party(items: Iterable[CanonicalTextItem]) -> list[CanonicalTextIt
     return [item for item in items if item.is_subject_authored]
 
 
+@dataclass(frozen=True)
+class ParsedExport:
+    """The subject's own canonical items, and how many third-party ones were dropped."""
+
+    items: list[CanonicalTextItem]
+    dropped_count: int
+
+
+class TooManyRecordsError(ValueError):
+    """The source holds more records than the caller allows."""
+
+
+def parse_and_drop(adapter: SourceAdapter, *, max_records: int | None = None) -> ParsedExport:
+    """Parse → normalize → drop third-party. CPU-bound: call it off the event loop for uploads.
+
+    One record at a time, so third-party content is never collected and `max_records` stops an
+    oversized source while it is being read.
+    """
+    items: list[CanonicalTextItem] = []
+    dropped_count = 0
+    for count, record in enumerate(adapter.parse(), start=1):
+        if max_records is not None and count > max_records:
+            raise TooManyRecordsError
+        item = normalize(record, platform=adapter.platform)
+        if item is None:
+            continue
+        kept = drop_third_party([item])
+        items += kept
+        dropped_count += 1 - len(kept)
+    return ParsedExport(items=items, dropped_count=dropped_count)
+
+
 def run_ingestion(adapter: SourceAdapter) -> list[CanonicalTextItem]:
     """Parse → normalize → drop third-party: the subject's own canonical items, ready for M1.3."""
-    normalized = (normalize(record, platform=adapter.platform) for record in adapter.parse())
-    canonical = [item for item in normalized if item is not None]
-    return drop_third_party(canonical)
+    return parse_and_drop(adapter).items
 
 
 @dataclass(frozen=True)
@@ -127,23 +169,25 @@ async def persist_items(
         await import_sources_repo.ensure_import_source(
             conn, import_source_id, profile_id, platform=items[0].platform, method=method
         )
-    vectors = embedder.embed([item.text for item in items])
     inserted = 0
-    for item, vector in zip(items, vectors, strict=True):
-        item_id = await items_repo.insert_canonical_item(
-            conn,
-            profile_id=profile_id,
-            owner_user_id=owner_user_id,
-            import_source_id=import_source_id,
-            plaintext=item.text,
-            embedding=vector,
-            posted_at=item.posted_at,
-            original_tz=item.original_tz,
-            is_subject_authored=item.is_subject_authored,
-            master_key=master_key,
-        )
-        if item_id is not None:
-            inserted += 1
+    for batch in batched(items, _EMBED_BATCH):
+        # In a thread: a whole export takes minutes to embed, and the worker's loop runs other jobs.
+        vectors = await asyncio.to_thread(embedder.embed, [item.text for item in batch])
+        for item, vector in zip(batch, vectors, strict=True):
+            item_id = await items_repo.insert_canonical_item(
+                conn,
+                profile_id=profile_id,
+                owner_user_id=owner_user_id,
+                import_source_id=import_source_id,
+                plaintext=item.text,
+                embedding=vector,
+                posted_at=item.posted_at,
+                original_tz=item.original_tz,
+                is_subject_authored=item.is_subject_authored,
+                master_key=master_key,
+            )
+            if item_id is not None:
+                inserted += 1
     return PersistResult(
         import_source_id=import_source_id, inserted=inserted, deduped=len(items) - inserted
     )

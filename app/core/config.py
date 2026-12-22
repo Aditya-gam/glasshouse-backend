@@ -70,6 +70,23 @@ class StorageSettings(BaseSettings):
     path_style: bool = True  # a local endpoint has no per-bucket DNS name; R2 accepts it too
 
 
+class ImportSettings(BaseSettings):
+    """Limits on an uploaded export (write-paths D3). Exceeding any of them is a 413."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env", env_file_encoding="utf-8", env_prefix="IMPORT_", extra="ignore"
+    )
+
+    max_upload_bytes: int = Field(default=50 * 1024 * 1024, gt=0)
+    max_uncompressed_bytes: int = Field(default=100 * 1024 * 1024, gt=0)  # the zip-bomb guard
+    max_members: int = Field(default=10_000, gt=0)  # entries in an uploaded zip
+    # Posts in one export. Bytes alone don't bound memory: 100 MB of two-byte rows is 50M records.
+    max_records: int = Field(default=200_000, gt=0)
+    # Uploads one process holds at once; further ones get a 503 to retry. An upload is kept in
+    # memory (never on disk), about 150 MB each in the worst case.
+    max_concurrent: int = Field(default=4, gt=0)
+
+
 class AuthSettings(BaseSettings):
     """Clerk JWT verification. JWKS is cached; issuer/audience verified when configured."""
 
@@ -179,6 +196,11 @@ def get_crypto_settings() -> CryptoSettings:
 @lru_cache
 def get_storage_settings() -> StorageSettings:
     return StorageSettings()
+
+
+@lru_cache
+def get_import_settings() -> ImportSettings:
+    return ImportSettings()
 
 
 @lru_cache

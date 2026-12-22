@@ -21,12 +21,16 @@ from schemathesis.specs.openapi.checks import (
 from app.main import app
 
 _schema = schemathesis.openapi.from_asgi("/openapi.json", app)
-# Exclude the DB-backed reads — /v1/runs, /v1/inferences, /v1/remediations, /v1/eval (covered by
-# test_runs_api / test_inferences_api / test_remediations_read / test_eval_reads) and the live
+# Exclude the DB-backed routes — /v1/runs, /v1/imports, /v1/inferences, /v1/remediations, /v1/eval
+# (covered by test_runs_api / test_imports / test_inferences_api / test_remediations_read /
+# test_eval_reads) and the live
 # account routes (fuzzed against a real DB in test_account_contract) — and the infra probes
 # /healthz, /readyz (all need a live DB, not part of the fuzzable v1 contract).
 _contract = _schema.exclude(
-    path_regex=r"^/(v1/runs|v1/inferences|v1/remediations|v1/eval|v1/account/consents|healthz|readyz)"
+    path_regex=(
+        r"^/(v1/runs|v1/imports|v1/inferences|v1/remediations|v1/eval|v1/account/consents"
+        r"|healthz|readyz)"
+    )
 ).exclude(path="/v1/account", method="GET")
 # Positive conformance only: responses match the declared schema, status, and content type.
 # Negative/coverage probing (unsupported methods → RFC 9110 Allow headers, etc.) is M7.3's gate.
