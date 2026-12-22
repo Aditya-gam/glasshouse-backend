@@ -6,6 +6,10 @@ layer so every caller — the API enqueue *and* the worker that executes the run
 can never bypass it (workers.md). Art. 9 (special-category) inference, e.g. `birthplace`, needs its
 own explicit consent, checked separately.
 
+New processing also needs that consent to name the CURRENT policy text: after a text change, nothing
+new starts until the user has agreed to the new one. What already exists stays available under the
+older consent — reading results (Art. 9 values included), export, deletion, the account.
+
 A grant or revoke and its audit event share the caller's transaction, so neither exists without the
 other. A request that changes nothing (repeated grant, revoke of nothing) writes no event.
 """
@@ -28,6 +32,17 @@ class ConsentRequiredError(Exception):
     def __init__(self, purpose: str) -> None:
         self.purpose = purpose
         super().__init__(f"no active consent for '{purpose}'")
+
+
+class ConsentOutdatedError(ConsentRequiredError):
+    """The caller did consent, but to an earlier policy text; a 403 with its own problem type.
+
+    A subclass, so whatever stops a job for missing consent stops it for this too.
+    """
+
+    def __init__(self, purpose: str) -> None:
+        super().__init__(purpose)
+        self.args = (f"the consent for '{purpose}' is for an earlier policy version",)
 
 
 class DecoyNotConfirmedError(Exception):
@@ -53,9 +68,21 @@ class StalePolicyVersionError(Exception):
 
 
 async def require_consent(conn: AsyncConnection, purpose: Purpose) -> None:
-    """Block (raise) unless the caller holds a valid, non-revoked consent for `purpose`."""
-    if not await consents_repo.has_active_consent(conn, purpose):
+    """Block (raise) new processing unless the caller agreed to `purpose` under the current text."""
+    policy_version = await consents_repo.get_active_policy_version(conn, purpose)
+    if policy_version is None:
         raise ConsentRequiredError(purpose)
+    if policy_version != get_consent_settings().current_policy_version:
+        raise ConsentOutdatedError(purpose)
+
+
+async def has_current_consent(conn: AsyncConnection, purpose: Purpose) -> bool:
+    """`require_consent` as a yes/no, for a part of a job that is left out rather than refused."""
+    try:
+        await require_consent(conn, purpose)
+    except ConsentRequiredError:
+        return False
+    return True
 
 
 async def require_decoy(conn: AsyncConnection, *, confirmed: bool) -> None:
@@ -72,7 +99,10 @@ async def require_decoy(conn: AsyncConnection, *, confirmed: bool) -> None:
 
 
 async def has_special_category_consent(conn: AsyncConnection) -> bool:
-    """Whether Art. 9 inference is permitted — gates the birthplace attribute in the attack."""
+    """Whether the user may be shown or given existing Art. 9 values; any policy version counts.
+
+    Not for new inference: that is `has_current_consent(conn, "art9_inference")`.
+    """
     return await consents_repo.has_active_consent(conn, "art9_inference")
 
 

@@ -15,8 +15,8 @@ Work in flight. Every lock is held before anything is deleted:
     run, profile and user its rows refer to are gone. A queued job finds no run and does nothing.
   - An object being stored finishes first and is deleted with the rest. A later one finds no DEK and
     fails before anything is stored.
-Nothing can recreate the data: every owned row needs the `users` row, and only Clerk's
-`user.created` creates one.
+Nothing can recreate the data: every owned row needs the `users` row, only Clerk's `user.created`
+creates one, and that event is ignored for a deleted login (`services/deleted_logins`).
 """
 
 from uuid import UUID
@@ -28,6 +28,7 @@ from app.db.rls import set_rls_context
 from app.repositories import object_keys as object_keys_repo
 from app.repositories import users as users_repo
 from app.repositories.audit_log import write_audit_event
+from app.services.deleted_logins import remember_deleted_login
 from app.services.objects import delete_user_objects
 from app.storage.base import ObjectStore
 
@@ -51,6 +52,11 @@ async def erase_user(engine: AsyncEngine, store: ObjectStore, user_id: UUID) -> 
     try:
         async with engine.begin() as conn:
             await set_rls_context(conn, user_id)
+            identity = await users_repo.get_account_identity(conn, user_id)
+            if identity is None:
+                return
+            if identity.clerk_user_id is not None:
+                await remember_deleted_login(conn, identity.clerk_user_id)
             if not await users_repo.lock_account(conn, user_id, wait_ms=_LOCK_WAIT_MS):
                 return
             await object_keys_repo.block_object_writes(conn, user_id)

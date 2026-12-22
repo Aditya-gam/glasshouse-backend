@@ -22,12 +22,14 @@ from alembic import command
 from app.api.deps import get_app_engine, get_arq_pool
 from app.api.errors import NotFound
 from app.api.v1.runs import cancel_run
-from app.core.config import get_database_settings
+from app.core.config import get_consent_settings, get_database_settings
 from app.db.rls import set_rls_context
 from app.gateway.prompts import ADVERSARY_VERSION, ENGINE_VERSION
 from app.main import app
 from app.repositories.profiles import get_or_create_self_profile
 from app.repositories.runs import insert_run_v2
+
+_POLICY_VERSION = get_consent_settings().current_policy_version
 
 
 class _FakePool:
@@ -93,7 +95,9 @@ async def client(app_engine: AsyncEngine, pool: _FakePool) -> AsyncIterator[Asyn
     app.dependency_overrides.clear()
 
 
-async def _seed_user(engine: AsyncEngine, *, consented: bool) -> uuid.UUID:
+async def _seed_user(
+    engine: AsyncEngine, *, consented: bool, policy_version: str = _POLICY_VERSION
+) -> uuid.UUID:
     async with engine.begin() as conn:
         user_id: uuid.UUID = (
             await conn.execute(text("INSERT INTO users DEFAULT VALUES RETURNING id"))
@@ -102,9 +106,9 @@ async def _seed_user(engine: AsyncEngine, *, consented: bool) -> uuid.UUID:
             await conn.execute(
                 text(
                     "INSERT INTO consents (user_id, purpose, policy_version) "
-                    "VALUES (:u, 'self_audit', 'v1')"
+                    "VALUES (:u, 'self_audit', :v)"
                 ),
-                {"u": user_id},
+                {"u": user_id, "v": policy_version},
             )
     return user_id
 
@@ -112,8 +116,10 @@ async def _seed_user(engine: AsyncEngine, *, consented: bool) -> uuid.UUID:
 _ATTACK = {"type": "attack", "params": {}}
 
 
-async def _seed_inference_for(app_engine: AsyncEngine, user_id: uuid.UUID) -> uuid.UUID:
-    """Persist a minimal location inference for `user_id`; returns its id (a remediation target)."""
+async def _seed_inference_for(
+    app_engine: AsyncEngine, user_id: uuid.UUID, attribute: str = "location"
+) -> uuid.UUID:
+    """Persist a minimal inference for `user_id`; returns its id (a remediation target)."""
     async with app_engine.connect() as conn, conn.begin():
         await set_rls_context(conn, user_id)
         profile_id = await get_or_create_self_profile(conn, user_id)
@@ -125,9 +131,9 @@ async def _seed_inference_for(app_engine: AsyncEngine, user_id: uuid.UUID) -> uu
                 text(
                     "INSERT INTO inferences (run_id, profile_id, attribute_code, modality, status, "
                     "engine_version, reasoning_reveals_art9) "
-                    "VALUES (:r, :p, 'location', 'text', 'inferred', :ev, false) RETURNING id"
+                    "VALUES (:r, :p, :a, 'text', 'inferred', :ev, false) RETURNING id"
                 ),
-                {"r": run_id, "p": profile_id, "ev": ENGINE_VERSION},
+                {"r": run_id, "p": profile_id, "a": attribute, "ev": ENGINE_VERSION},
             )
         ).scalar_one()
         return inference_id
@@ -225,6 +231,44 @@ async def test_post_without_consent_is_forbidden(
     assert resp.headers["content-type"] == "application/problem+json"
     assert resp.json()["type"].endswith("/consent-missing")
     assert pool.jobs == []  # nothing enqueued — fail closed before the queue
+
+
+async def test_outdated_consent_blocks_a_new_run_but_not_reading_or_export(
+    client: AsyncClient, owner_engine: AsyncEngine, pool: _FakePool
+) -> None:
+    user = await _seed_user(owner_engine, consented=True, policy_version="an-earlier-text")
+    headers = {"X-Dev-User-Id": str(user)}
+
+    refused = await client.post("/v1/runs", json=_ATTACK, headers=headers)
+
+    assert refused.status_code == 403
+    assert refused.json()["type"].endswith("/consent-outdated")  # not "consent-missing"
+    assert pool.jobs == []
+    assert (await client.get("/v1/runs", headers=headers)).status_code == 200
+    assert (await client.get("/v1/inferences", headers=headers)).status_code == 200
+    assert (await client.post("/v1/account/export", headers=headers)).status_code == 202
+
+
+async def test_outdated_art9_consent_blocks_a_special_category_remediation(
+    client: AsyncClient, owner_engine: AsyncEngine, app_engine: AsyncEngine, pool: _FakePool
+) -> None:
+    user = await _seed_user(owner_engine, consented=True)  # self_audit is current
+    async with owner_engine.begin() as conn:
+        await conn.execute(
+            text(
+                "INSERT INTO consents (user_id, purpose, special_category, policy_version) "
+                "VALUES (:u, 'art9_inference', true, 'an-earlier-text')"
+            ),
+            {"u": user},
+        )
+    inference_id = await _seed_inference_for(app_engine, user, "birthplace")
+    body = {"type": "remediation", "params": {"inference_id": str(inference_id)}}
+
+    resp = await client.post("/v1/runs", json=body, headers={"X-Dev-User-Id": str(user)})
+
+    assert resp.status_code == 403
+    assert resp.json()["type"].endswith("/consent-outdated")
+    assert pool.jobs == []
 
 
 async def test_idempotency_key_dedupes(

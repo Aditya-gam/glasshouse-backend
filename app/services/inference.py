@@ -61,6 +61,22 @@ def resolve_ensemble(n_runs: int | None, temperature: float | None) -> tuple[int
     return runs, temp
 
 
+def _without_explanations(guess: AttributeGuess) -> AttributeGuess:
+    """The guess without the text the model wrote to justify it; values and quotes stay."""
+    candidates = [
+        candidate.model_copy(
+            update={
+                "evidence": [
+                    evidence.model_copy(update={"rationale": None})
+                    for evidence in candidate.evidence
+                ]
+            }
+        )
+        for candidate in guess.candidates
+    ]
+    return guess.model_copy(update={"reasoning": None, "candidates": candidates})
+
+
 async def ensemble_consensus(
     profile_fn: ProfileFn,
     content: str,
@@ -77,6 +93,10 @@ async def ensemble_consensus(
     Shared by the Profiler (`infer_profile`) and the held-out adversary (`services.adversary`), so
     the two run byte-identical inference logic through different gateway slots. `profile_fn` names
     the slot (profiler vs adversary). Content is never logged.
+
+    The model is asked for all attributes whatever the consent. Without `allow_special_category`
+    nothing of the special category leaves here: not the Art. 9 attribute, and not any explanation,
+    since the one for a location can name a birthplace (decided 2026-12-22).
     """
     by_attribute: dict[AttributeCode, list[AttributeGuess]] = defaultdict(list)
     for _ in range(runs):
@@ -97,7 +117,7 @@ async def ensemble_consensus(
             consensus = await aggregate_occupation(attribute_guesses, judge, n_runs=runs)
         else:
             consensus = aggregate(attribute, attribute_guesses, n_runs=runs)
-        guesses.append(consensus)
+        guesses.append(consensus if allow_special_category else _without_explanations(consensus))
     return guesses
 
 

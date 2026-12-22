@@ -30,7 +30,12 @@ from app.api.deps import (
     get_object_store,
     get_owner_engine,
 )
-from app.core.config import ImportSettings, StorageSettings, get_database_settings
+from app.core.config import (
+    ImportSettings,
+    StorageSettings,
+    get_consent_settings,
+    get_database_settings,
+)
 from app.main import app
 from app.retrieval.embedder import EMBEDDING_DIM
 from app.services.imports import stage_upload
@@ -138,9 +143,9 @@ async def _seed_user(owner_engine: AsyncEngine, *, consented: bool = True) -> uu
             await conn.execute(
                 text(
                     "INSERT INTO consents (user_id, purpose, policy_version) "
-                    "VALUES (:u, 'self_audit', 'v1')"
+                    "VALUES (:u, 'self_audit', :v)"
                 ),
-                {"u": user_id},
+                {"u": user_id, "v": get_consent_settings().current_policy_version},
             )
     return user_id
 

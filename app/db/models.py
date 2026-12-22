@@ -479,6 +479,15 @@ class Remediation(_UuidPk, _Timestamped, Base):
     evaluator_engine_version: Mapped[str | None] = mapped_column(Text)
 
 
+class DeletedLogin(Base):
+    """A deleted Clerk login, as a keyed hash; outlives the user on purpose (migration 0018)."""
+
+    __tablename__ = "deleted_logins"
+
+    login_hmac: Mapped[str] = mapped_column(Text, primary_key=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
 # --------------------------------------------------------------- audit --
 class AuditLog(_UuidPk, _Timestamped, Base):
     __tablename__ = "audit_log"
