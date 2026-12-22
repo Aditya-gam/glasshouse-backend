@@ -243,6 +243,7 @@ async def _seed_user(owner_engine: AsyncEngine, app_engine: AsyncEngine, marker:
             posted_at=None,
             original_tz=None,
             is_subject_authored=True,
+            expires_at=None,
             master_key=_MASTER_KEY,
         )
         assert item_id is not None

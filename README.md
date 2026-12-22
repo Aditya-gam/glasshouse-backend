@@ -10,7 +10,7 @@ UI prototype live in the hub repo.
 ```bash
 make sync        # install dependencies (uv)
 make hooks       # install the pre-commit git hooks (once)
-make dev         # Postgres + Redis + SeaweedFS + hot-reload API → http://localhost:8000/healthz
+make dev         # Postgres + Redis + SeaweedFS + worker + hot-reload API → http://localhost:8000/healthz
 make test        # pytest (spins real Postgres + SeaweedFS via testcontainers — Docker must be running)
 make check       # ruff (lint+format) + mypy --strict
 ```
@@ -21,7 +21,13 @@ Files are kept in an S3-compatible object store: SeaweedFS from `docker-compose.
 Cloudflare R2 at deploy. `app/services/objects.py` encrypts every object before it leaves the process
 (AES-256-GCM, one key per object, wrapped in Postgres under the user's key), so the store holds only
 ciphertext and deleting the user's key makes their objects unreadable. The `STORAGE_*` variables in
-`.env.example` default to the local service. No route uses the store yet; uploads are the first.
+`.env.example` default to the local service.
+
+The worker (`arq app.workers.queue.WorkerSettings`) runs the queued imports, audits and exports, and two
+hourly jobs. One of them deletes imported content `RETENTION_DAYS` (180) after it was stored, along
+with every quote, explanation and rewrite made from it; findings stay. The consent text promises
+this, so a deployment without a running worker breaks it. `app/repositories/retention.py` lists every
+place the content is copied to: a new column that can hold a user's words has to be added there.
 
 Interactive API reference: **`/scalar`** (rendered from the OpenAPI schema); FastAPI's `/docs` and `/redoc` are also available.
 

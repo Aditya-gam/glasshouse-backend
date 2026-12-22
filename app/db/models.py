@@ -57,9 +57,14 @@ class _Timestamped:
 # ----------------------------------------------------------------- identity --
 class User(_UuidPk, _Timestamped, Base):
     __tablename__ = "users"
+    __table_args__ = (
+        CheckConstraint("retention IN ('retain','discard')", name="ck_users_retention"),
+    )
 
     clerk_user_id: Mapped[str | None] = mapped_column(Text, unique=True)
     email: Mapped[str | None] = mapped_column(Text)
+    # `discard` is stored but not applied until W7: content expires by `items.expires_at` for both.
+    retention: Mapped[str] = mapped_column(Text, server_default=text("'retain'"))
 
 
 class Organization(_UuidPk, _Timestamped, Base):
@@ -194,6 +199,7 @@ class Item(_UuidPk, _Timestamped, Base):
     posted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     original_tz: Mapped[str | None] = mapped_column(Text)
     is_subject_authored: Mapped[bool] = mapped_column(Boolean, server_default=text("true"))
+    # When the purge deletes this post and every copy of its text. Null only for benchmark data.
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 

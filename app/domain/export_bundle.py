@@ -48,6 +48,13 @@ SPECIAL-CATEGORY DATA
     because an explanation of another result can mention your birthplace.
   To get them, give that consent in your account settings and request a new export.
 
+CONTENT THAT HAS BEEN DELETED
+  Your posts are deleted when their retention period ends ("expires_at" in content.json). The
+  findings stay. A quote ("span"), an explanation or a suggested rewrite that is empty was deleted
+  with the post it came from.
+  "retention" in account.json is your chosen setting. "discard" is saved but not applied yet: until
+  it is, your posts are deleted when their retention period ends, like with "retain".
+
 NOT INCLUDED
   Encryption keys, and the access tokens of connected accounts: they are credentials.
   Search vectors and duplicate-check codes: they are computed from the posts in content.json.

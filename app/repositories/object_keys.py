@@ -20,7 +20,7 @@ _NO_DATA_FOUND = "P0002"  # PL/pgSQL 'no_data_found' — decrypt_field raises it
 def _object_write_lock(owner_user_id: UUID) -> dict[str, str]:
     """One advisory lock per user: shared by object writes, taken exclusively by erasure.
 
-    Advisory because the app role has no privilege to lock the `users` or `data_keys` row itself.
+    Advisory because the app role has no privilege on `data_keys`, the row that is really at stake.
     """
     return {"key": f"object-write:{owner_user_id}"}
 

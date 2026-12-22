@@ -191,7 +191,7 @@ async def run_eval(
             await persist_attribute_guess(
                 conn,
                 guess,
-                valid_item_ids=inference.valid_item_ids,
+                item_texts=inference.item_texts,
                 owner_user_id=SYNTHPAI_USER_ID,
                 profile_id=persona_id,
                 run_id=run_id,

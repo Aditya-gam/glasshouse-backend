@@ -324,13 +324,16 @@ class ConsentGrant(ApiModel):
     policy_version: str
 
 
+Retention = Literal["retain", "discard"]
+
+
 class RetentionUpdate(ApiModel):
-    retention: Literal["retain", "discard"]
+    retention: Retention
 
 
 class AccountRead(ApiModel):
     consents: ConsentRead
-    retention: Literal["retain", "discard"]
+    retention: Retention
     connected_accounts: list[ConnectedAccountRead]
     current_policy_version: str  # the version a new ConsentGrant must cite (backend is the source)
 

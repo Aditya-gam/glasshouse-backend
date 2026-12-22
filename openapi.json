@@ -2162,7 +2162,7 @@
     },
     "/v1/account/retention": {
       "put": {
-        "description": "Set the retention window (`retain` | `discard`); returns the updated account.",
+        "description": "Set the retention window (`retain` | `discard`); returns the updated account.\n\n`discard` is saved but not applied yet: for now content is deleted when its retention window\nends, whichever is chosen, so a client must not present it as active.",
         "operationId": "set_retention_v1_account_retention_put",
         "parameters": [
           {

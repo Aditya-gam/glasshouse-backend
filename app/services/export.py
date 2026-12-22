@@ -78,7 +78,7 @@ async def _collect(
             "email": identity.email,
             "sign_in_id": identity.clerk_user_id,
             "created_at": identity.created_at,
-            "settings": {"retention": "retain"},  # the only behaviour until W4
+            "settings": {"retention": await users_repo.get_retention(conn, user_id)},
             "connected_accounts": await data_repo.list_connected_accounts(conn, user_id),
             "consent_history": await data_repo.list_consent_history(conn, user_id),
         },

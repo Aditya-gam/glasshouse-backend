@@ -117,6 +117,8 @@ async def list_stranded_uploads(
 
     Their run is over, or it is older than any job can be.
     """
+    # Raise if RLS would hide rows from this role, instead of reporting that nothing is stranded.
+    await conn.execute(text("SET LOCAL row_security = off"))
     result = await conn.execute(
         text(
             "SELECT p.user_id, r.id FROM import_sources s "

@@ -1,7 +1,30 @@
 # Local dev stack.
-#   default profile : db + redis + seaweedfs + api (hot-reload)
+#   default profile : db + redis + seaweedfs + api (hot-reload) + worker
 #   gateway profile : LiteLLM Proxy + Ollama — `docker compose --profile gateway up` (wired at T3/M1.5)
-# The arq worker service joins the default profile at M1.9 (WorkerSettings).
+
+# The api and the worker are the same code against the same services.
+x-app: &app
+  build:
+    context: .
+    target: dev
+  volumes:
+    - .:/app                # bind-mount source for hot-reload
+    - venv:/app/.venv       # mask the host path; seeded from the image's baked venv
+  depends_on:
+    db:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+    seaweedfs:
+      condition: service_healthy
+x-app-environment: &app-environment
+  DATABASE_URL: postgresql+asyncpg://glasshouse:glasshouse@db:5432/glasshouse
+  # The RLS-enforced app role must also point at the compose `db` host — its default is
+  # localhost, which is unreachable inside the container (500s on every request-path call).
+  APP_DATABASE_URL: postgresql+asyncpg://glasshouse_app:glasshouse_app@db:5432/glasshouse
+  REDIS_URL: redis://redis:6379
+  STORAGE_ENDPOINT_URL: http://seaweedfs:8333
+
 services:
   db:
     image: pgvector/pgvector:pg16
@@ -67,28 +90,20 @@ services:
       retries: 10
 
   api:
-    build:
-      context: .
-      target: dev
-    environment:
-      DATABASE_URL: postgresql+asyncpg://glasshouse:glasshouse@db:5432/glasshouse
-      # The RLS-enforced app role must also point at the compose `db` host — its default is
-      # localhost, which is unreachable inside the container (500s on every request-path call).
-      APP_DATABASE_URL: postgresql+asyncpg://glasshouse_app:glasshouse_app@db:5432/glasshouse
-      REDIS_URL: redis://redis:6379
-      STORAGE_ENDPOINT_URL: http://seaweedfs:8333
+    <<: *app
+    environment: *app-environment
     ports:
       - "8000:8000"
-    volumes:
-      - .:/app                # bind-mount source for hot-reload
-      - venv:/app/.venv       # mask the host path; seeded from the image's baked venv
-    depends_on:
-      db:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-      seaweedfs:
-        condition: service_healthy
+
+  # Runs the queued jobs (imports, audits, exports) and the hourly deletions. Without it uploads and
+  # exports stay queued and expired content is never deleted. It doesn't reload: restart it after a
+  # code change.
+  worker:
+    <<: *app
+    command: ["arq", "app.workers.queue.WorkerSettings"]
+    environment:
+      <<: *app-environment
+      LITELLM_BASE_URL: http://litellm:4000   # the `gateway` profile; audits fail without it
 
   # --- gateway profile: the model egress; real config + slots land at T3/M1.5 ---
   litellm:

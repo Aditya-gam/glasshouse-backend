@@ -28,8 +28,8 @@ _schema = schemathesis.openapi.from_asgi("/openapi.json", app)
 # test_erasure).
 _contract = _schema.exclude(
     path_regex=(
-        r"^/(v1/runs|v1/imports|v1/inferences|v1/remediations|v1/eval|v1/account/(consents|export)"
-        r"|healthz|readyz)"
+        r"^/(v1/runs|v1/imports|v1/inferences|v1/remediations|v1/eval"
+        r"|v1/account/(consents|export|retention)|healthz|readyz)"
     )
 ).exclude(path="/v1/account", method=["GET", "DELETE"])
 # Positive conformance only: responses match the declared schema, status, and content type.

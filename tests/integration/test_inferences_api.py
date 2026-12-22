@@ -135,7 +135,7 @@ async def _seed_run_with_inferences(
             await persist_attribute_guess(
                 conn,
                 guess,
-                valid_item_ids=set(),
+                item_texts={},
                 owner_user_id=user_id,
                 profile_id=profile_id,
                 run_id=run_id,
@@ -283,7 +283,7 @@ async def _seed_location_run(
         await persist_attribute_guess(
             conn,
             guess,
-            valid_item_ids=set(),
+            item_texts={},
             owner_user_id=user_id,
             profile_id=profile_id,
             run_id=run_id,

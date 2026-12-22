@@ -29,7 +29,7 @@ class AccountIdentity:
 
 
 async def get_account_identity(conn: AsyncConnection, user_id: UUID) -> AccountIdentity | None:
-    """What `users` holds about one user. Privileged — the app role has no grant on `users`."""
+    """What `users` holds about one user. Privileged — of these the app role can read only `id`."""
     result = await conn.execute(
         text("SELECT email, clerk_user_id, created_at FROM users WHERE id = :id"),
         {"id": user_id},
@@ -38,6 +38,21 @@ async def get_account_identity(conn: AsyncConnection, user_id: UUID) -> AccountI
     if row is None:
         return None
     return AccountIdentity(email=row[0], clerk_user_id=row[1], created_at=row[2])
+
+
+async def get_retention(conn: AsyncConnection, user_id: UUID) -> str | None:
+    """The user's retention setting (RLS-scoped), or None if there is no such user."""
+    result = await conn.execute(text("SELECT retention FROM users WHERE id = :id"), {"id": user_id})
+    retention: str | None = result.scalar_one_or_none()
+    return retention
+
+
+async def set_retention(conn: AsyncConnection, user_id: UUID, retention: str) -> None:
+    """Change the user's own retention setting (RLS-scoped)."""
+    await conn.execute(
+        text("UPDATE users SET retention = :retention WHERE id = :id"),
+        {"retention": retention, "id": user_id},
+    )
 
 
 async def upsert_user(conn: AsyncConnection, clerk_user_id: str, email: str | None) -> None:
