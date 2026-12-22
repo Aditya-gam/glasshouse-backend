@@ -4,17 +4,32 @@ A session-scoped real Postgres (pgvector/pgcrypto image) via testcontainers for 
 Each integration module provisions its own Alembic-migrated container + engines + seeding (the RLS
 setup lives with the test that needs it). The T2 tracer-schema harness was retired at M1.9b — its
 crypto/RLS gates now run on the production schema (test_crypto, test_rls_isolation).
+
+`object_store` is the real S3 adapter on an empty bucket in a session-scoped SeaweedFS.
 """
 
 from collections.abc import AsyncIterator, Iterator
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
 
 import pytest
 import pytest_asyncio
+import yaml
+from aiobotocore.session import get_session
+from botocore.config import Config
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from testcontainers.core.container import DockerContainer
+from testcontainers.core.wait_strategies import HttpWaitStrategy
 from testcontainers.postgres import PostgresContainer
 
+from app.core.config import StorageSettings
+from app.storage.s3 import S3ObjectStore
+
 _PG_IMAGE = "pgvector/pgvector:pg16"
+_COMPOSE_FILE = Path(__file__).parent.parent / "docker-compose.yml"
+_S3_PORT = 8333
 
 
 @pytest.fixture(scope="session")
@@ -39,3 +54,45 @@ async def engine(postgres: PostgresContainer) -> AsyncIterator[AsyncEngine]:
         await conn.execute(text("CREATE EXTENSION IF NOT EXISTS pgcrypto"))
     yield eng
     await eng.dispose()
+
+
+@pytest.fixture(scope="session")
+def seaweedfs_url() -> Iterator[str]:
+    """SeaweedFS started from its docker-compose definition, so the pin and flags can't drift."""
+    service = yaml.safe_load(_COMPOSE_FILE.read_text())["services"]["seaweedfs"]
+    with (
+        DockerContainer(service["image"])
+        .with_command(service["command"])
+        .with_envs(**service["environment"])
+        .with_exposed_ports(_S3_PORT)
+        .waiting_for(HttpWaitStrategy(_S3_PORT, "/healthz"))
+    ) as container:
+        yield f"http://{container.get_container_host_ip()}:{container.get_exposed_port(_S3_PORT)}"
+
+
+@pytest.fixture
+def storage_settings(seaweedfs_url: str) -> StorageSettings:
+    """The default settings on a bucket of this test's own, which does not exist yet.
+
+    `model_construct` skips the environment, so a developer's `.env` can't redirect the tests.
+    """
+    return StorageSettings.model_construct(endpoint_url=seaweedfs_url, bucket=f"test-{uuid4()}")
+
+
+@pytest.fixture
+def object_store(storage_settings: StorageSettings) -> S3ObjectStore:
+    return S3ObjectStore(storage_settings)
+
+
+@pytest_asyncio.fixture
+async def s3(storage_settings: StorageSettings) -> AsyncIterator[Any]:
+    """The bare SDK client, for seeding and for looking at the bucket without the adapter."""
+    async with get_session().create_client(
+        "s3",
+        endpoint_url=storage_settings.endpoint_url,
+        aws_access_key_id=storage_settings.access_key_id,
+        aws_secret_access_key=storage_settings.secret_access_key,
+        region_name=storage_settings.region,
+        config=Config(s3={"addressing_style": "path"}, max_pool_connections=32),
+    ) as client:
+        yield client

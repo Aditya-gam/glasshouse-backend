@@ -15,11 +15,11 @@ hooks: ## Install the pre-commit git hooks
 	uv run pre-commit install --install-hooks
 	uv run pre-commit install --hook-type pre-push
 
-dev: ## Bring up the local stack (Postgres + Redis + hot-reload API)
+dev: ## Bring up the local stack (Postgres + Redis + SeaweedFS + hot-reload API)
 	$(COMPOSE) up --build
 
-up: ## Start the backing services in the background (db + redis)
-	$(COMPOSE) up -d db redis
+up: ## Start the backing services in the background (db + redis + seaweedfs)
+	$(COMPOSE) up -d db redis seaweedfs
 
 down: ## Stop the stack
 	$(COMPOSE) down
@@ -27,7 +27,7 @@ down: ## Stop the stack
 logs: ## Tail the stack logs
 	$(COMPOSE) logs -f
 
-test: ## Run the test suite (spins a real Postgres via testcontainers)
+test: ## Run the test suite (spins real Postgres + SeaweedFS via testcontainers)
 	uv run pytest
 
 migrate: ## Apply database migrations (available from M0.4)

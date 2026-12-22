@@ -13,6 +13,7 @@ import os
 from dataclasses import dataclass
 from uuid import UUID, uuid4
 
+from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from sqlalchemy.ext.asyncio import AsyncConnection
 
@@ -46,20 +47,21 @@ async def put_object(
 ) -> StoredObject:
     """Encrypt `data` under a fresh key, store the ciphertext, and wrap the key under the DEK.
 
-    The stored blob is `nonce + ciphertext + tag` (GCM); the plaintext never reaches the store.
+    The stored blob is `nonce + ciphertext + tag` (GCM); the plaintext never reaches the store. The
+    key is wrapped before the upload, so a user without a DEK fails with nothing stored.
     """
     object_key = AESGCM.generate_key(bit_length=_KEY_BITS)
     nonce = os.urandom(_NONCE_BYTES)
     blob = nonce + AESGCM(object_key).encrypt(nonce, data, None)
     segment = f"{prefix}/" if prefix else ""
     key_path = f"u/{owner_user_id}/{segment}{uuid4()}"
-    await store.put(key_path, blob)
     wrapped_key = await object_keys.wrap_object_key(
         conn,
         owner_user_id=owner_user_id,
         key_b64=base64.b64encode(object_key).decode(),
         master_key=master_key,
     )
+    await store.put(key_path, blob)
     return StoredObject(key_path=key_path, wrapped_key=wrapped_key)
 
 
@@ -73,8 +75,8 @@ async def get_object(
 ) -> bytes:
     """Unwrap the object key (caller's DEK), fetch the blob, and AES-GCM open it.
 
-    Raises `ObjectUnrecoverable` if the DEK is gone (shred), and `InvalidTag` if the ciphertext was
-    tampered with (authenticated encryption).
+    Raises `ObjectUnrecoverable` if the DEK is gone (shred; the failed lookup also aborts the
+    caller's transaction), and `InvalidTag` if the ciphertext was tampered with or truncated.
     """
     key_b64 = await object_keys.unwrap_object_key(
         conn, wrapped_key=wrapped_key, master_key=master_key
@@ -83,6 +85,8 @@ async def get_object(
         raise ObjectUnrecoverable(key_path)
     object_key = base64.b64decode(key_b64)
     blob = await store.get(key_path)
+    if len(blob) < _NONCE_BYTES:
+        raise InvalidTag  # truncated below the nonce; AESGCM would raise ValueError instead
     nonce, ciphertext = blob[:_NONCE_BYTES], blob[_NONCE_BYTES:]
     return AESGCM(object_key).decrypt(nonce, ciphertext, None)
 

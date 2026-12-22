@@ -1,5 +1,5 @@
 # Local dev stack.
-#   default profile : db + redis + api (hot-reload)
+#   default profile : db + redis + seaweedfs + api (hot-reload)
 #   gateway profile : LiteLLM Proxy + Ollama — `docker compose --profile gateway up` (wired at T3/M1.5)
 # The arq worker service joins the default profile at M1.9 (WorkerSettings).
 services:
@@ -30,6 +30,42 @@ services:
       timeout: 3s
       retries: 10
 
+  # S3-compatible object store for dev and tests (Cloudflare R2 at deploy). It only ever receives
+  # blobs the app has already encrypted. Pinned by version AND digest; the test suite starts its
+  # container from this definition, so what is tested is what runs here.
+  seaweedfs:
+    image: chrislusf/seaweedfs:4.58@sha256:f26673b1a6c7545d8b68f70513ebe07b71d2c5d1173357039e5b679bcb5ea168
+    command:
+      - server
+      # The master, volume and filer ports have no authentication: keep them on the container's
+      # loopback and open only the S3 gateway, which checks request signatures. The gateway's own
+      # gRPC port (18333) follows it onto the compose network: never publish that one.
+      - -ip=127.0.0.1
+      - -ip.bind=127.0.0.1
+      - -s3
+      - -s3.ip.bind=0.0.0.0
+      - -s3.port.iceberg=0
+      - -s3.port.lance=0
+      - -s3.iam=false
+      - -s3.autoCreateBucket=false    # as on R2: a missing bucket is an error the adapter handles
+      - -volume.max=100               # fixed; otherwise it depends on how much disk is free
+      - -master.telemetry=false       # upstream reports usage statistics by default
+    environment:
+      # Never unset these: with no credentials configured SeaweedFS accepts anonymous requests.
+      AWS_ACCESS_KEY_ID: glasshouse
+      AWS_SECRET_ACCESS_KEY: glasshouse
+      # Volumes reserved per new bucket. The default of 7 runs out of slots after a few buckets.
+      WEED_MASTER_VOLUME_GROWTH_COPY_1: "1"
+    ports:
+      - "127.0.0.1:8333:8333"
+    volumes:
+      - objects:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8333/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
   api:
     build:
       context: .
@@ -40,6 +76,7 @@ services:
       # localhost, which is unreachable inside the container (500s on every request-path call).
       APP_DATABASE_URL: postgresql+asyncpg://glasshouse_app:glasshouse_app@db:5432/glasshouse
       REDIS_URL: redis://redis:6379
+      STORAGE_ENDPOINT_URL: http://seaweedfs:8333
     ports:
       - "8000:8000"
     volumes:
@@ -49,6 +86,8 @@ services:
       db:
         condition: service_healthy
       redis:
+        condition: service_healthy
+      seaweedfs:
         condition: service_healthy
 
   # --- gateway profile: the model egress; real config + slots land at T3/M1.5 ---
@@ -73,5 +112,6 @@ services:
 
 volumes:
   pgdata:
+  objects:
   venv:
   ollama:

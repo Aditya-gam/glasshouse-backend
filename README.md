@@ -10,12 +10,18 @@ UI prototype live in the hub repo.
 ```bash
 make sync        # install dependencies (uv)
 make hooks       # install the pre-commit git hooks (once)
-make dev         # Postgres + Redis + hot-reload API → http://localhost:8000/healthz
-make test        # pytest (spins a real Postgres via testcontainers — Docker must be running)
+make dev         # Postgres + Redis + SeaweedFS + hot-reload API → http://localhost:8000/healthz
+make test        # pytest (spins real Postgres + SeaweedFS via testcontainers — Docker must be running)
 make check       # ruff (lint+format) + mypy --strict
 ```
 The model egress (LiteLLM Proxy + Ollama) is declared under the `gateway` compose profile and
 wired up at T3/M1.5: `docker compose --profile gateway up`. See `docs/` in the hub for the spec.
+
+Files are kept in an S3-compatible object store: SeaweedFS from `docker-compose.yml` locally,
+Cloudflare R2 at deploy. `app/services/objects.py` encrypts every object before it leaves the process
+(AES-256-GCM, one key per object, wrapped in Postgres under the user's key), so the store holds only
+ciphertext and deleting the user's key makes their objects unreadable. The `STORAGE_*` variables in
+`.env.example` default to the local service. No route uses the store yet; uploads are the first.
 
 Interactive API reference: **`/scalar`** (rendered from the OpenAPI schema); FastAPI's `/docs` and `/redoc` are also available.
 
@@ -30,9 +36,10 @@ flowchart TB
   SVC --> REPO[repositories]
   SVC --> DOM[domain core - pure, no IO]
   REPO --> DB[(Postgres + pgvector + pgcrypto)]
+  SVC --> OBJ[(S3 object store - ciphertext only)]
   SVC --> GW[LiteLLM proxy - single model egress]
 ```
 
 **Stack:** FastAPI · SQLAlchemy 2.0 (async) + Alembic · `arq` (Redis) workers · pydantic v2 ·
-`instructor` · `uv`. Layered (Clean Architecture): `app/{api,services,repositories,domain,workers,db,...}`.
+`instructor` · `uv`. Layered (Clean Architecture): `app/{api,services,repositories,domain,workers,storage,db,...}`.
 See the hub's `docs/` for the authoritative spec and `docs/11-roadmap/tasks-backend.md` for the build order.

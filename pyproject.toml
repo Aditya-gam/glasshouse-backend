@@ -41,6 +41,8 @@ dev = [
     "pytest-cov>=6.0",
     "hypothesis>=6.155.7",
     "huggingface-hub>=0.26",
+    "pyyaml>=6.0",
+    "types-pyyaml>=6.0.12",
 ]
 
 [tool.ruff]
