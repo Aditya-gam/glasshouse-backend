@@ -13,6 +13,7 @@ from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.services.consent import (
+    ConsentOutdatedError,
     ConsentRequiredError,
     DecoyNotConfirmedError,
     StalePolicyVersionError,
@@ -123,11 +124,16 @@ async def _validation_handler(request: Request, exc: Exception) -> JSONResponse:
 
 
 async def _consent_handler(request: Request, exc: Exception) -> JSONResponse:
-    """The consent gate (services/consent.py) denied the run → 403 (fail closed)."""
+    """The consent gate (services/consent.py) denied the run → 403 (fail closed).
+
+    Two problem types, so a client can tell a first consent from one to agree to again because the
+    policy text changed.
+    """
+    outdated = isinstance(exc, ConsentOutdatedError)
     return _problem(
         status_code=status.HTTP_403_FORBIDDEN,
-        title="Consent required",
-        problem_type=f"{_PROBLEM_BASE}/consent-missing",
+        title="Consent out of date" if outdated else "Consent required",
+        problem_type=f"{_PROBLEM_BASE}/{'consent-outdated' if outdated else 'consent-missing'}",
         detail=str(exc),  # the purpose only — never PII
         instance=request.url.path,
     )

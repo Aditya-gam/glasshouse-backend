@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from testcontainers.postgres import PostgresContainer
 
 from alembic import command
-from app.core.config import get_database_settings
+from app.core.config import get_consent_settings, get_database_settings
 from app.db.crypto import provision_user_dek
 from app.db.rls import set_rls_context
 from app.domain.output_schema import (
@@ -44,6 +44,7 @@ from app.workers.remediation import remediation_run
 
 _MASTER_KEY = "test-master-key-not-a-real-secret"
 _PIN = "Seattle"
+_POLICY_VERSION = get_consent_settings().current_policy_version
 
 
 class _FakeEmbedder:
@@ -199,17 +200,17 @@ async def _seed(
         await conn.execute(
             text(
                 "INSERT INTO consents (user_id, purpose, policy_version) "
-                "VALUES (:u, 'self_audit', 'v1')"
+                "VALUES (:u, 'self_audit', :v)"
             ),
-            {"u": user_id},
+            {"u": user_id, "v": _POLICY_VERSION},
         )
         if decoy_consent:
             await conn.execute(
                 text(
                     "INSERT INTO consents (user_id, purpose, policy_version) "
-                    "VALUES (:u, 'decoy', 'v1')"
+                    "VALUES (:u, 'decoy', :v)"
                 ),
-                {"u": user_id},
+                {"u": user_id, "v": _POLICY_VERSION},
             )
     records = [ParsedTextRecord(text="A PST morning walk in Seattle.", is_subject_authored=True)]
     async with app_engine.connect() as conn, conn.begin():

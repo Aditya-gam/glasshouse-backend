@@ -27,6 +27,7 @@ from app.api.errors import NotFound, NotImplementedYet
 from app.api.v1.pagination import InvalidCursor, decode_cursor, encode_cursor
 from app.api.v1.schemas import RemediationParams, RunAccepted, RunCreate, RunPage, RunStatus
 from app.db.rls import set_rls_context
+from app.domain.attributes import BY_CODE
 from app.gateway.prompts import ADVERSARY_VERSION, ENGINE_VERSION
 from app.repositories import inferences as inferences_repo
 from app.repositories import profiles as profiles_repo
@@ -94,9 +95,13 @@ async def _create_remediation_run(
     except ValidationError as exc:
         # surface a missing/invalid inference_id as the standard 422 (not a 500).
         raise RequestValidationError(exc.errors()) from exc
-    profile_id = await inferences_repo.get_inference_profile(conn, params.inference_id)
-    if profile_id is None:
+    target = await inferences_repo.get_inference_scope(conn, params.inference_id)
+    if target is None:
         raise NotFound("inference not found")
+    profile_id, attribute = target
+    if BY_CODE[attribute].is_art9:
+        # proving the edit infers the special category again; refused here so the client learns why.
+        await require_consent(conn, "art9_inference")
     if params.decoy:
         # the decoy option publishes a falsehood — gate on standing consent + this per-use confirm.
         await require_decoy(conn, confirmed=True)

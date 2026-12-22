@@ -127,7 +127,8 @@ class ConsentSettings(BaseSettings):
     """The consent policy version a grant must cite (write-paths D4).
 
     Changes only together with new policy text in the frontend (`lib/consent/policy.ts`), so a
-    stored `policy_version` always names the words the user was shown.
+    stored `policy_version` always names the words the user was shown. Changing it stops new audits,
+    remediations and uploads for every user until they agree to the new text.
     """
 
     model_config = _ENV

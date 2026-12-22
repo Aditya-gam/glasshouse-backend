@@ -9,6 +9,7 @@ import os
 import uuid
 from collections.abc import AsyncIterator, Iterable, Iterator
 from decimal import Decimal
+from typing import Any
 
 import pytest
 import pytest_asyncio
@@ -18,7 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from testcontainers.postgres import PostgresContainer
 
 from alembic import command
-from app.core.config import get_database_settings
+from app.core.config import get_consent_settings, get_database_settings
 from app.db.crypto import provision_user_dek
 from app.db.rls import set_rls_context
 from app.domain.output_schema import RawAttributeGuess, RawCandidate
@@ -38,6 +39,7 @@ from app.workers.attack import attack_run
 from app.workers.errors import JobFailed
 
 _MASTER_KEY = "test-master-key-not-a-real-secret"
+_POLICY_VERSION = get_consent_settings().current_policy_version
 
 
 class _FakeEmbedder:
@@ -142,7 +144,11 @@ def patched_worker(monkeypatch: pytest.MonkeyPatch, app_engine: AsyncEngine) -> 
 
 
 async def _seed(
-    owner_engine: AsyncEngine, app_engine: AsyncEngine, *, consented: bool
+    owner_engine: AsyncEngine,
+    app_engine: AsyncEngine,
+    *,
+    consented: bool,
+    policy_version: str = _POLICY_VERSION,
 ) -> tuple[uuid.UUID, uuid.UUID]:
     """Provision a user (+DEK, +item, +queued run) and optionally consent; return (user, run)."""
     async with owner_engine.begin() as conn:
@@ -154,9 +160,9 @@ async def _seed(
             await conn.execute(
                 text(
                     "INSERT INTO consents (user_id, purpose, policy_version) "
-                    "VALUES (:u, 'self_audit', 'v1')"
+                    "VALUES (:u, 'self_audit', :v)"
                 ),
-                {"u": user_id},
+                {"u": user_id, "v": policy_version},
             )
     records = [ParsedTextRecord(text="A PST morning walk in Seattle.", is_subject_authored=True)]
     async with app_engine.connect() as conn, conn.begin():
@@ -273,11 +279,19 @@ async def test_attack_fails_closed_when_calibration_missing(
 
 
 @pytest.mark.usefixtures("patched_worker")
-async def test_attack_run_blocked_when_consent_revoked(
-    monkeypatch: pytest.MonkeyPatch, owner_engine: AsyncEngine, app_engine: AsyncEngine
+@pytest.mark.parametrize(
+    "consent",
+    [{"consented": False}, {"consented": True, "policy_version": "an-earlier-text"}],
+    ids=["revoked", "outdated"],
+)
+async def test_attack_run_blocked_without_current_consent(
+    monkeypatch: pytest.MonkeyPatch,
+    owner_engine: AsyncEngine,
+    app_engine: AsyncEngine,
+    consent: dict[str, Any],
 ) -> None:
     monkeypatch.setattr(attack_module, "GatewayClient", _FakeGatewayClient)
-    user_id, run_id = await _seed(owner_engine, app_engine, consented=False)
+    user_id, run_id = await _seed(owner_engine, app_engine, **consent)
 
     await attack_run({}, str(run_id), str(user_id))  # no consent → terminal, does not raise
 

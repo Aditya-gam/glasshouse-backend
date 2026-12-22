@@ -1,9 +1,9 @@
 """The `attack` arq task → `services/inference` (workers.md: thin wrapper, no logic in workers).
 
-Opens an RLS-scoped session on the app role, **re-checks consent** (revocation is immediate, so the
-gate runs at execution too, not only at enqueue), builds the real dependencies, and executes the
-pre-created run. Secrets never travel through the queue — the worker resolves the master key locally
-(env/KMS). On failure the run is marked terminal; non-consent failures end the job with `JobFailed`.
+Opens an RLS-scoped session on the app role, **re-checks consent** (it may have been revoked or
+outdated since the enqueue), builds the real dependencies, and executes the pre-created run. Secrets
+never travel through the queue — the worker resolves the master key locally (env/KMS). On failure
+the run is marked terminal; non-consent failures end the job with `JobFailed`.
 """
 
 import logging
@@ -21,7 +21,7 @@ from app.retrieval.embedder import default_embedder
 from app.retrieval.pii import default_pii_detector
 from app.services.consent import (
     ConsentRequiredError,
-    has_special_category_consent,
+    has_current_consent,
     require_consent,
 )
 from app.services.geocoding import default_geocoder
@@ -45,8 +45,8 @@ async def attack_run(ctx: dict[Any, Any], run_id: str, owner_user_id: str) -> No
                 run = await runs_repo.get_run(conn, run_uuid)
                 if run is None or run.status == "canceled":
                     return  # canceled before pickup (or gone) — honor the cancellation, do nothing
-                await require_consent(conn, "self_audit")  # revocation is immediate → re-check here
-                allow_art9 = await has_special_category_consent(conn)
+                await require_consent(conn, "self_audit")  # may have changed since the enqueue
+                allow_art9 = await has_current_consent(conn, "art9_inference")
                 await execute_attack_run(
                     conn,
                     run_uuid,
@@ -60,7 +60,7 @@ async def attack_run(ctx: dict[Any, Any], run_id: str, owner_user_id: str) -> No
                     judge=GatewayOccupationJudge(gateway),
                 )
         except ConsentRequiredError:
-            logger.warning("attack run %s blocked: consent revoked", run_id)
+            logger.warning("attack run %s blocked: no current consent", run_id)
             await _mark_failed(conn, owner_uuid, run_uuid)  # terminal, not retried
         except Exception as exc:
             failure = type(exc).__name__  # the type only: the error itself can hold content

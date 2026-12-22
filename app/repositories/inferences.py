@@ -13,6 +13,8 @@ from uuid import UUID
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection
 
+from app.domain.output_schema import AttributeCode
+
 # --- v2 attack persistence (M1.7): inference + candidates + evidence ------------------------
 
 
@@ -193,17 +195,20 @@ async def get_inference_reliability(conn: AsyncConnection, inference_id: UUID) -
     return None if row is None else row[0]
 
 
-async def get_inference_profile(conn: AsyncConnection, inference_id: UUID) -> UUID | None:
-    """The inference's profile id (RLS-scoped), or None if absent/hidden — no decryption needed.
+async def get_inference_scope(
+    conn: AsyncConnection, inference_id: UUID
+) -> tuple[UUID, AttributeCode] | None:
+    """The inference's (profile id, attribute), RLS-scoped; None if absent/hidden.
 
-    Lets the enqueue endpoint scope the remediation run to the target's profile without touching the
-    master key (that stays a worker concern).
+    What the enqueue endpoint needs to scope and consent-gate a remediation run. Nothing is
+    decrypted, so the master key stays a worker concern.
     """
     result = await conn.execute(
-        text("SELECT profile_id FROM inferences WHERE id = :inf"), {"inf": inference_id}
+        text("SELECT profile_id, attribute_code FROM inferences WHERE id = :inf"),
+        {"inf": inference_id},
     )
     row = result.first()
-    return None if row is None else row[0]
+    return None if row is None else (row[0], row[1])
 
 
 async def get_inference_target(

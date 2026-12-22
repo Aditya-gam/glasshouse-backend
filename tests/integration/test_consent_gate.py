@@ -20,12 +20,14 @@ from testcontainers.postgres import PostgresContainer
 
 from alembic import command
 from app.api.errors import register_error_handlers
-from app.core.config import get_database_settings
+from app.core.config import get_consent_settings, get_database_settings
 from app.db.rls import set_rls_context
 from app.repositories import consents as consents_repo
 from app.services.consent import (
+    ConsentOutdatedError,
     ConsentRequiredError,
     DecoyNotConfirmedError,
+    has_current_consent,
     has_special_category_consent,
     require_consent,
     require_decoy,
@@ -82,17 +84,19 @@ async def _grant(
     *,
     special: bool = False,
     revoked: bool = False,
+    policy_version: str | None = None,
 ) -> None:
     async with engine.begin() as conn:
         await conn.execute(
             text(
                 "INSERT INTO consents (user_id, purpose, special_category, policy_version, "
-                "revoked_at) VALUES (:u, :p, :sc, 'v1', :rev)"
+                "revoked_at) VALUES (:u, :p, :sc, :v, :rev)"
             ),
             {
                 "u": user_id,
                 "p": purpose,
                 "sc": special,
+                "v": policy_version or get_consent_settings().current_policy_version,
                 "rev": datetime.now(UTC) if revoked else None,
             },
         )
@@ -123,6 +127,21 @@ async def test_revoked_consent_blocks(owner_engine: AsyncEngine, app_engine: Asy
         await set_rls_context(conn, user)
         with pytest.raises(ConsentRequiredError):
             await require_consent(conn, "self_audit")
+
+
+async def test_outdated_consent_covers_what_exists_but_nothing_new(
+    owner_engine: AsyncEngine, app_engine: AsyncEngine
+) -> None:
+    user = await _seed_user(owner_engine)
+    old = "an-earlier-text"
+    await _grant(owner_engine, user, "self_audit", policy_version=old)
+    await _grant(owner_engine, user, "art9_inference", special=True, policy_version=old)
+    async with app_engine.connect() as conn, conn.begin():
+        await set_rls_context(conn, user)
+        with pytest.raises(ConsentOutdatedError):
+            await require_consent(conn, "self_audit")
+        assert await has_current_consent(conn, "art9_inference") is False  # no new inference
+        assert await has_special_category_consent(conn) is True  # existing values stay readable
 
 
 async def test_consent_is_rls_scoped(owner_engine: AsyncEngine, app_engine: AsyncEngine) -> None:
