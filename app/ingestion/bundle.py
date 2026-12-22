@@ -31,6 +31,11 @@ _SAFE_COMPRESSION = frozenset({zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED})
 _CHUNK_BYTES = 64 * 1024
 # Parsed values cost up to ~100x their bytes in memory. Real exports hold under 6M per 100 MB.
 _MAX_VALUES = 10_000_000
+# Every value follows one of these, so counting them bounds the parser before it runs.
+_SEPARATORS: dict[UploadPlatform, tuple[bytes, ...]] = {
+    "reddit": (b",", b"\n"),
+    "x": (b",", b"{", b"["),
+}
 
 
 class UnusableUpload(ValueError):
@@ -125,17 +130,13 @@ def build_bundle(
     return output.getvalue()
 
 
-def limit_values(content: bytes, separators: Sequence[bytes]) -> None:
-    """Raise `UploadTooLarge` if parsing `content` would create too many values.
-
-    Every value follows one of `separators`, so counting them bounds the parser's memory up front.
-    """
-    if sum(content.count(separator) for separator in separators) > _MAX_VALUES:
-        raise UploadTooLarge("The export holds too many values.")
-
-
 def read_members(platform: UploadPlatform, archive: bytes) -> Iterator[tuple[str, bytes]]:
-    """The needed members of `archive` as `(name, content)`, in reading order."""
+    """The needed members of `archive` as `(name, content)`, in reading order.
+
+    Raises `UploadTooLarge` before handing out a member that would take the whole export past
+    `_MAX_VALUES`, so the parsers' memory is bounded however the values are spread over members.
+    """
+    values = 0
     with zipfile.ZipFile(io.BytesIO(archive)) as bundle:
         paths = {
             name: path
@@ -143,4 +144,8 @@ def read_members(platform: UploadPlatform, archive: bytes) -> Iterator[tuple[str
             if (name := _member_name(platform, path)) is not None
         }
         for name in sorted(paths, key=lambda member: _part_order(platform, member)):
-            yield name, bundle.read(paths[name])
+            content = bundle.read(paths[name])
+            values += sum(content.count(separator) for separator in _SEPARATORS[platform])
+            if values > _MAX_VALUES:
+                raise UploadTooLarge("The export holds too many values.")
+            yield name, content
