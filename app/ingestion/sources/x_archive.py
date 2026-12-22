@@ -15,7 +15,7 @@ from datetime import datetime
 from typing import Any
 
 from app.ingestion.base import Method, ParsedTextRecord, Platform
-from app.ingestion.bundle import limit_values, read_members
+from app.ingestion.bundle import read_members
 
 _RETWEET = re.compile(r"\b(?:RT|MT):?\s?@\w", re.IGNORECASE)
 _QUOTED_TWEET = re.compile(r"""["“]@\w{1,15}:[^"”]*(?:["”]|$)""")
@@ -51,7 +51,6 @@ class XArchiveAdapter:
 
     def _records(self) -> Iterator[ParsedTextRecord]:
         for _name, content in read_members("x", self._archive):
-            limit_values(content, (b",", b"{", b"["))
             for entry in _strip_js_wrapper(content.decode("utf-8")):
                 tweet = entry.get("tweet", entry)
                 text: str = tweet.get("full_text") or tweet.get("text") or ""

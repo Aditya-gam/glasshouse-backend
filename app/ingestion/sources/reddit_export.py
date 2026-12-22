@@ -14,7 +14,7 @@ from collections.abc import Iterable, Iterator
 from datetime import UTC, datetime
 
 from app.ingestion.base import Method, ParsedTextRecord, Platform
-from app.ingestion.bundle import limit_values, read_members
+from app.ingestion.bundle import read_members
 
 # Per member, the columns that hold what the user wrote.
 _TEXT_FIELDS: dict[str, tuple[str, ...]] = {
@@ -56,7 +56,6 @@ class RedditExportAdapter:
 
     def _records(self) -> Iterator[ParsedTextRecord]:
         for name, content in read_members("reddit", self._archive):
-            limit_values(content, (b",", b"\n"))
             text = content.decode("utf-8-sig")  # a spreadsheet re-save adds a byte-order mark
             # Not DictReader: it builds every column for every row, so a header with a million
             # columns would make each two-byte row cost a million steps.
