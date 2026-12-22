@@ -2,7 +2,7 @@
 
 Drives the worker task with the real Alembic schema and monkeypatched dependencies (no model, no
 Redis): the happy path succeeds, a revoked consent marks the run failed without raising, and a
-gateway failure marks it failed and re-raises (so arq retries / dead-letters).
+gateway failure marks it failed and raises `JobFailed` without the original error.
 """
 
 import os
@@ -35,6 +35,7 @@ from app.services.ingestion import ingest_and_persist
 from app.services.occupation import StringMatchJudge
 from app.workers import attack as attack_module
 from app.workers.attack import attack_run
+from app.workers.errors import JobFailed
 
 _MASTER_KEY = "test-master-key-not-a-real-secret"
 
@@ -290,8 +291,10 @@ async def test_attack_run_failure_marks_failed_and_reraises(
     monkeypatch.setattr(attack_module, "GatewayClient", _FailingGatewayClient)
     user_id, run_id = await _seed(owner_engine, app_engine, consented=True)
 
-    with pytest.raises(RuntimeError):
-        await attack_run({}, str(run_id), str(user_id))  # re-raises for arq retry/DLQ
+    with pytest.raises(JobFailed) as failed:
+        await attack_run({}, str(run_id), str(user_id))
+    # arq logs the whole exception chain, and the original error can hold the user's text.
+    assert failed.value.__context__ is None
 
     assert await _run_status(owner_engine, run_id) == "failed"
 

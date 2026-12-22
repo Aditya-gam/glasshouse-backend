@@ -44,6 +44,7 @@ async def remediation_run(
     run_uuid, owner_uuid, inference_uuid = UUID(run_id), UUID(owner_user_id), UUID(inference_id)
     master_key = crypto.get_master_key()  # resolved locally — never carried in the job payload
     gateway = GatewayClient()
+    failure: str | None = None
     async with app_engine.connect() as conn:
         try:
             async with conn.begin():
@@ -75,11 +76,12 @@ async def remediation_run(
             logger.warning("remediation run %s blocked: consent revoked", run_id)
             await _mark_failed(conn, owner_uuid, run_uuid)  # terminal, not retried
         except Exception as exc:
-            logger.error(
-                "remediation run %s failed: %s", run_id, type(exc).__name__
-            )  # type only, no PII
+            failure = type(exc).__name__  # the type only: the error itself can hold content
+        # Outside the handler, so an error raised from here on can't carry the original along.
+        if failure is not None:
+            logger.error("remediation run %s failed: %s", run_id, failure)
             await _mark_failed(conn, owner_uuid, run_uuid)
-            raise JobFailed(type(exc).__name__) from None  # never the original: it can hold content
+            raise JobFailed(failure)
 
 
 async def _mark_failed(conn: AsyncConnection, owner_uuid: UUID, run_uuid: UUID) -> None:

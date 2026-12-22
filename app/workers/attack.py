@@ -37,6 +37,7 @@ async def attack_run(ctx: dict[Any, Any], run_id: str, owner_user_id: str) -> No
     run_uuid, owner_uuid = UUID(run_id), UUID(owner_user_id)
     master_key = crypto.get_master_key()  # resolved locally — never carried in the job payload
     gateway = GatewayClient()
+    failure: str | None = None
     async with app_engine.connect() as conn:
         try:
             async with conn.begin():
@@ -62,11 +63,12 @@ async def attack_run(ctx: dict[Any, Any], run_id: str, owner_user_id: str) -> No
             logger.warning("attack run %s blocked: consent revoked", run_id)
             await _mark_failed(conn, owner_uuid, run_uuid)  # terminal, not retried
         except Exception as exc:
-            logger.error(
-                "attack run %s failed: %s", run_id, type(exc).__name__
-            )  # type only, no PII
+            failure = type(exc).__name__  # the type only: the error itself can hold content
+        # Outside the handler, so an error raised from here on can't carry the original along.
+        if failure is not None:
+            logger.error("attack run %s failed: %s", run_id, failure)
             await _mark_failed(conn, owner_uuid, run_uuid)
-            raise JobFailed(type(exc).__name__) from None  # never the original: it can hold content
+            raise JobFailed(failure)
 
 
 async def _mark_failed(conn: AsyncConnection, owner_uuid: UUID, run_uuid: UUID) -> None:
