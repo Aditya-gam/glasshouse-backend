@@ -243,7 +243,7 @@ async def _seed(
         await persist_attribute_guess(
             conn,
             guess,
-            valid_item_ids=set(),
+            item_texts={},
             owner_user_id=user_id,
             profile_id=profile_id,
             run_id=attack_run,

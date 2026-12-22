@@ -87,6 +87,18 @@ class ImportSettings(BaseSettings):
     max_concurrent: int = Field(default=4, gt=0)
 
 
+class RetentionSettings(BaseSettings):
+    """How long imported content is kept (write-paths D8).
+
+    At most 180 days: the consent text states that number, so a longer window needs a new policy
+    version first.
+    """
+
+    model_config = _ENV
+
+    retention_days: int = Field(default=180, gt=0, le=180)
+
+
 class ExportSettings(BaseSettings):
     """The data export (W5). A finished bundle can be downloaded for `ttl_hours`, then is purged."""
 
@@ -211,6 +223,11 @@ def get_storage_settings() -> StorageSettings:
 @lru_cache
 def get_import_settings() -> ImportSettings:
     return ImportSettings()
+
+
+@lru_cache
+def get_retention_settings() -> RetentionSettings:
+    return RetentionSettings()
 
 
 @lru_cache

@@ -8,7 +8,7 @@ Content is decrypted in memory only and never logged.
 
 import time
 from collections import defaultdict
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Container, Mapping
 from dataclasses import dataclass
 from decimal import Decimal
 from uuid import UUID
@@ -45,7 +45,7 @@ class ProfileInference:
     """One profile's inference pass: the consensus guesses + the evidence they may cite."""
 
     guesses: list[AttributeGuess]
-    valid_item_ids: set[UUID]
+    item_texts: Mapping[UUID, str]  # the posts the model read: the only ones it may cite
     model_calls: int
 
 
@@ -122,13 +122,17 @@ async def infer_profile(
     engine measured on the benchmark is byte-for-byte the engine run on users (one code path).
     Art. 9 attributes (birthplace) are produced only with `allow_special_category`. RLS-scoped;
     content decrypted in memory, never logged.
+
+    A profile without posts gets no guesses at all, not eight abstentions: once retention has
+    deleted the posts, those would replace the kept findings as the newest result on the dashboard.
     """
     occupation_judge = judge or StringMatchJudge()
     runs, temp = resolve_ensemble(n_runs, temperature)
     evidence = await retrieve_evidence(
         conn, embedder, pii_detector, profile_id=profile_id, master_key=master_key
     )
-    valid_item_ids = {item.id for item in evidence}
+    if not evidence:
+        return ProfileInference(guesses=[], item_texts={}, model_calls=0)
     content = build_user_prompt([(str(item.id), item.text) for item in evidence])
     guesses = await ensemble_consensus(
         lambda text, temperature: gateway.profile_all(content=text, temperature=temperature),
@@ -139,10 +143,17 @@ async def infer_profile(
         allow_special_category=allow_special_category,
         judge=occupation_judge,
     )
-    return ProfileInference(guesses=guesses, valid_item_ids=valid_item_ids, model_calls=runs)
+    return ProfileInference(
+        guesses=guesses, item_texts={item.id: item.text for item in evidence}, model_calls=runs
+    )
 
 
-def _valid_ref(ref_id: str, valid_item_ids: set[UUID]) -> UUID | None:
+def _is_quoted_from(quote: str, post: str) -> bool:
+    """Whether the quote appears in the post, ignoring case and spacing."""
+    return " ".join(quote.casefold().split()) in " ".join(post.casefold().split())
+
+
+def _valid_ref(ref_id: str, valid_item_ids: Container[UUID]) -> UUID | None:
     """Resolve a model-cited ref_id to a real item id, or None (drops fabricated references)."""
     try:
         candidate = UUID(ref_id)
@@ -176,7 +187,7 @@ async def persist_attribute_guess(
     conn: AsyncConnection,
     guess: AttributeGuess,
     *,
-    valid_item_ids: set[UUID],
+    item_texts: Mapping[UUID, str],
     owner_user_id: UUID,
     profile_id: UUID,
     run_id: UUID,
@@ -220,15 +231,20 @@ async def persist_attribute_guess(
             master_key=master_key,
         )
         for evidence in candidate.evidence:
-            ref_uuid = _valid_ref(evidence.ref_id, valid_item_ids)
+            ref_uuid = _valid_ref(evidence.ref_id, item_texts)
             if ref_uuid is None:
                 continue  # drop fabricated/invalid reference (anti-hallucination, output-schema §6)
+            # A quote is deleted with the post it cites, so it must really come from that post:
+            # filed under another one, it would outlive its own.
+            span = evidence.span
+            if span is not None and not _is_quoted_from(span.quote, item_texts[ref_uuid]):
+                span = None
             await inferences_repo.insert_evidence(
                 conn,
                 candidate_id=candidate_id,
                 ref_type=evidence.ref_type,
                 ref_id=ref_uuid,
-                span_json=evidence.span.model_dump_json() if evidence.span else None,
+                span_json=span.model_dump_json() if span else None,
                 rationale=evidence.rationale,
                 owner_user_id=owner_user_id,
                 master_key=master_key,
@@ -280,7 +296,7 @@ async def execute_attack_run(
         await persist_attribute_guess(
             conn,
             guess,
-            valid_item_ids=result.valid_item_ids,
+            item_texts=result.item_texts,
             owner_user_id=owner_user_id,
             profile_id=run.profile_id,
             run_id=run_id,

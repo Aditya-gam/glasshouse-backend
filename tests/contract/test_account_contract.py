@@ -1,6 +1,6 @@
 """Schemathesis over the live account routes (W1) — fuzzed against a real, migrated database.
 
-`test_contract` covers the routes that answer without a database; these three read and write one.
+`test_contract` covers the routes that answer without a database; these read and write one.
 """
 
 import uuid
@@ -28,7 +28,7 @@ from app.core.config import get_database_settings
 from app.main import app
 
 _schema = schemathesis.openapi.from_asgi("/openapi.json", app)
-_account = _schema.include(path_regex=r"^/v1/account/consents").include(
+_account = _schema.include(path_regex=r"^/v1/account/(consents|retention)").include(
     path="/v1/account", method="GET"
 )
 _CHECKS = [response_schema_conformance, status_code_conformance, content_type_conformance]

@@ -21,6 +21,7 @@ from app.repositories import import_sources as import_sources_repo
 from app.repositories import items as items_repo
 from app.repositories import profiles as profiles_repo
 from app.retrieval.embedder import Embedder
+from app.services.retention import content_expiry
 
 _EMBED_BATCH = 256  # items held as vectors at once
 
@@ -169,6 +170,7 @@ async def persist_items(
         await import_sources_repo.ensure_import_source(
             conn, import_source_id, profile_id, platform=items[0].platform, method=method
         )
+    expires_at = None if method == "loader" else content_expiry()  # benchmark data is no one's
     inserted = 0
     for batch in batched(items, _EMBED_BATCH):
         # In a thread: a whole export takes minutes to embed, and the worker's loop runs other jobs.
@@ -184,6 +186,7 @@ async def persist_items(
                 posted_at=item.posted_at,
                 original_tz=item.original_tz,
                 is_subject_authored=item.is_subject_authored,
+                expires_at=expires_at,
                 master_key=master_key,
             )
             if item_id is not None:

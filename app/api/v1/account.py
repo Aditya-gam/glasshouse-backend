@@ -1,12 +1,12 @@
 """Account endpoints — data-subject rights + consent.
 
-The account read, consent grant/revoke (W1), erasure (W3 — synchronous, 204, D5) and the data export
-(W5 — a run with an owner-only expiring download, D2) are live; each consent change, erasure and
-export writes an audit event. Retention is still a contract-first stub (write-paths WC, W4).
+The account read, consent grant/revoke (W1), erasure (W3 — synchronous, 204, D5), the data export
+(W5 — a run with an owner-only expiring download, D2) and the retention setting (W4). Each consent
+change, erasure and export writes an audit event.
 """
 
 from collections.abc import AsyncIterator
-from typing import Annotated
+from typing import Annotated, cast
 from uuid import UUID
 
 from arq.connections import ArqRedis
@@ -25,7 +25,7 @@ from app.api.deps import (
     get_owner_engine,
     get_scoped_session,
 )
-from app.api.errors import NotFound, NotImplementedYet
+from app.api.errors import NotFound
 from app.api.v1.schemas import (
     AccountRead,
     ConnectedAccountRead,
@@ -34,12 +34,14 @@ from app.api.v1.schemas import (
     ConsentRead,
     ConsentState,
     Problem,
+    Retention,
     RetentionUpdate,
     RunAccepted,
 )
 from app.core.config import get_consent_settings
 from app.repositories import connected_accounts as connected_accounts_repo
 from app.repositories import consents as consents_repo
+from app.repositories import users as users_repo
 from app.services import consent as consent_service
 from app.services import export as export_service
 from app.services.erasure import erase_user
@@ -47,7 +49,6 @@ from app.storage.base import ObjectStore
 
 router = APIRouter(prefix="/v1/account", tags=["account"])
 
-_NOT_YET = "retention lands in M5.W (W4)"
 _CHUNK_BYTES = 64 * 1024
 # A grant whose policy_version is not the current one is refused.
 _PROBLEM = {"model": Problem, "content": {"application/problem+json": {}}}
@@ -66,6 +67,9 @@ def _consent_state(consent: consents_repo.ActiveConsent | None) -> ConsentState:
 
 
 async def _read_account(conn: AsyncConnection, user_id: UUID) -> AccountRead:
+    retention = await users_repo.get_retention(conn, user_id)
+    if retention is None:
+        raise NotFound("account not found")  # deleted after the token was checked
     active = {c.purpose: c for c in await consents_repo.list_active_consents(conn, user_id)}
     accounts = await connected_accounts_repo.list_connected_accounts(conn, user_id)
     return AccountRead(
@@ -74,7 +78,7 @@ async def _read_account(conn: AsyncConnection, user_id: UUID) -> AccountRead:
             art9_inference=_consent_state(active.get("art9_inference")),
             decoy=_consent_state(active.get("decoy")),
         ),
-        retention="retain",  # the only behaviour until W4 adds users.retention
+        retention=cast(Retention, retention),  # held to these values by a CHECK
         connected_accounts=[
             ConnectedAccountRead(id=a.id, platform=a.platform, status=a.status) for a in accounts
         ],
@@ -119,10 +123,17 @@ async def revoke_consent(
 
 @router.put("/retention")
 async def set_retention(
-    body: RetentionUpdate, user_id: Annotated[UUID, Depends(get_current_user)]
+    body: RetentionUpdate,
+    user_id: Annotated[UUID, Depends(get_current_user)],
+    conn: _ScopedSession,
 ) -> AccountRead:
-    """Set the retention window (`retain` | `discard`); returns the updated account."""
-    raise NotImplementedYet(_NOT_YET)
+    """Set the retention window (`retain` | `discard`); returns the updated account.
+
+    `discard` is saved but not applied yet: for now content is deleted when its retention window
+    ends, whichever is chosen, so a client must not present it as active.
+    """
+    await users_repo.set_retention(conn, user_id, body.retention)
+    return await _read_account(conn, user_id)
 
 
 @router.post("/export", status_code=status.HTTP_202_ACCEPTED)

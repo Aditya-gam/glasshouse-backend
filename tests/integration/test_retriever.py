@@ -188,6 +188,7 @@ async def _add_profile_with_item(
             posted_at=None,
             original_tz=None,
             is_subject_authored=True,
+            expires_at=None,
             master_key=_MASTER_KEY,
         )
     return profile_id
