@@ -244,6 +244,29 @@ async def test_idempotency_key_dedupes(
     assert count == 1 and len(pool.jobs) == 1  # one run, one enqueue
 
 
+async def test_two_users_can_send_the_same_idempotency_key(
+    client: AsyncClient, owner_engine: AsyncEngine, pool: _FakePool
+) -> None:
+    user_a = await _seed_user(owner_engine, consented=True)
+    user_b = await _seed_user(owner_engine, consented=True)
+    key = {"Idempotency-Key": "same-key"}
+
+    first = await client.post(
+        "/v1/runs", json=_ATTACK, headers={"X-Dev-User-Id": str(user_a), **key}
+    )
+    second = await client.post(
+        "/v1/runs", json=_ATTACK, headers={"X-Dev-User-Id": str(user_b), **key}
+    )
+    replay = await client.post(
+        "/v1/runs", json=_ATTACK, headers={"X-Dev-User-Id": str(user_b), **key}
+    )
+
+    assert (first.status_code, second.status_code) == (202, 202)
+    assert first.json()["run_id"] != second.json()["run_id"]
+    assert replay.json()["run_id"] == second.json()["run_id"]  # a retry still finds its own run
+    assert len(pool.jobs) == 2
+
+
 async def test_get_returns_status(client: AsyncClient, owner_engine: AsyncEngine) -> None:
     user = await _seed_user(owner_engine, consented=True)
     headers = {"X-Dev-User-Id": str(user)}
