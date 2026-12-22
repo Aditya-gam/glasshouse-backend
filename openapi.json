@@ -3559,7 +3559,7 @@
     },
     "/v1/inferences/{inference_id}/confirm": {
       "post": {
-        "description": "Confirm/deny a candidate of this inference (upsert into `inference_feedback`); lands at W6.\n\nTakes the candidate id, not its value (write-paths D7). 404 for an inference the user does not\nown (no existence signal).",
+        "description": "Confirm/deny a candidate of this inference (upsert into `inference_feedback`).\n\nTakes the candidate id, not its value (write-paths D7). 404 for an inference the user does not\nown (no existence signal), and the same 404 for a candidate that is not one of this inference's.",
         "operationId": "confirm_inference_v1_inferences__inference_id__confirm_post",
         "parameters": [
           {

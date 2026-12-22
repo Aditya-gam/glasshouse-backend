@@ -127,6 +127,39 @@ async def insert_evidence(
     )
 
 
+# --- confirm/deny (W6): the user's verdict on one ranked candidate -----------------------------
+
+
+async def upsert_feedback(
+    conn: AsyncConnection,
+    *,
+    user_id: UUID,
+    inference_id: UUID,
+    candidate_id: UUID,
+    confirmed: bool,
+) -> bool:
+    """Record the user's verdict on a candidate; a repeat call updates the same row.
+
+    Returns False, storing nothing, unless the candidate belongs to this inference and the inference
+    to `user_id`. The ownership join is the app-layer check on top of RLS, and the check and the
+    write are one statement, so nothing can change between them.
+    """
+    result = await conn.execute(
+        text(
+            "INSERT INTO inference_feedback (inference_id, candidate_id, confirmed) "
+            "SELECT c.inference_id, c.id, CAST(:confirmed AS boolean) "
+            "FROM inference_candidates c "
+            "JOIN inferences i ON i.id = c.inference_id "
+            "JOIN profiles p ON p.id = i.profile_id "
+            "WHERE c.id = :cand AND c.inference_id = :inf AND p.user_id = :user_id "
+            "ON CONFLICT (inference_id, candidate_id) DO UPDATE SET confirmed = EXCLUDED.confirmed "
+            "RETURNING id"
+        ),
+        {"confirmed": confirmed, "cand": candidate_id, "inf": inference_id, "user_id": user_id},
+    )
+    return result.first() is not None
+
+
 # --- remediation target (M3.7): the attribute + profile + top-1 value being defended -----------
 
 
