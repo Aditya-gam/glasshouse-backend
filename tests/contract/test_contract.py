@@ -21,15 +21,14 @@ from schemathesis.specs.openapi.checks import (
 from app.main import app
 
 _schema = schemathesis.openapi.from_asgi("/openapi.json", app)
-# Exclude the DB-backed routes — /v1/runs, /v1/imports, /v1/inferences, /v1/remediations, /v1/eval
-# (covered by test_runs_api / test_imports / test_inferences_api / test_remediations_read /
-# test_eval_reads) and the live
-# account routes (fuzzed against a real DB in test_account_contract) — and the infra probes
-# /healthz, /readyz (all need a live DB, not part of the fuzzable v1 contract). Account deletion is
-# excluded for good: this test runs against whatever database is configured (see test_erasure).
+# Exclude the DB-backed routes, covered by test_runs_api, test_imports, test_inferences_api,
+# test_remediations_read, test_eval_reads, test_account_contract and test_export, and the infra
+# probes /healthz, /readyz (all need a live DB, not part of the fuzzable v1 contract). Account
+# deletion is excluded for good: this test runs against whatever database is configured (see
+# test_erasure).
 _contract = _schema.exclude(
     path_regex=(
-        r"^/(v1/runs|v1/imports|v1/inferences|v1/remediations|v1/eval|v1/account/consents"
+        r"^/(v1/runs|v1/imports|v1/inferences|v1/remediations|v1/eval|v1/account/(consents|export)"
         r"|healthz|readyz)"
     )
 ).exclude(path="/v1/account", method=["GET", "DELETE"])

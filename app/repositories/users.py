@@ -1,5 +1,7 @@
 """Data access for `users` — the authentication lookup, the Clerk mirror, and erasure."""
 
+from dataclasses import dataclass
+from datetime import datetime
 from uuid import UUID
 
 from sqlalchemy import text
@@ -17,6 +19,25 @@ async def get_user_id_by_clerk_id(conn: AsyncConnection, clerk_user_id: str) -> 
         return None
     user_id: UUID = row[0]
     return user_id
+
+
+@dataclass(frozen=True)
+class AccountIdentity:
+    email: str | None
+    clerk_user_id: str | None
+    created_at: datetime
+
+
+async def get_account_identity(conn: AsyncConnection, user_id: UUID) -> AccountIdentity | None:
+    """What `users` holds about one user. Privileged — the app role has no grant on `users`."""
+    result = await conn.execute(
+        text("SELECT email, clerk_user_id, created_at FROM users WHERE id = :id"),
+        {"id": user_id},
+    )
+    row = result.first()
+    if row is None:
+        return None
+    return AccountIdentity(email=row[0], clerk_user_id=row[1], created_at=row[2])
 
 
 async def upsert_user(conn: AsyncConnection, clerk_user_id: str, email: str | None) -> None:

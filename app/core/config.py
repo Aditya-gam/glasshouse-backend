@@ -87,6 +87,16 @@ class ImportSettings(BaseSettings):
     max_concurrent: int = Field(default=4, gt=0)
 
 
+class ExportSettings(BaseSettings):
+    """The data export (W5). A finished bundle can be downloaded for `ttl_hours`, then is purged."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env", env_file_encoding="utf-8", env_prefix="EXPORT_", extra="ignore"
+    )
+
+    ttl_hours: int = Field(default=24, ge=1)
+
+
 class AuthSettings(BaseSettings):
     """Clerk JWT verification. JWKS is cached; issuer/audience verified when configured."""
 
@@ -201,6 +211,11 @@ def get_storage_settings() -> StorageSettings:
 @lru_cache
 def get_import_settings() -> ImportSettings:
     return ImportSettings()
+
+
+@lru_cache
+def get_export_settings() -> ExportSettings:
+    return ExportSettings()
 
 
 @lru_cache

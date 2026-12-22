@@ -65,6 +65,9 @@ _SEED = (
     "VALUES (:media, 'gps', 'ct')",
     "INSERT INTO runs (id, profile_id, type, status) VALUES (:run, :profile, 'attack', 'queued')",
     "INSERT INTO run_metrics (run_id) VALUES (:run)",
+    "INSERT INTO export_bundles "
+    "(run_id, owner_user_id, object_ref, wrapped_key, includes_special_category, expires_at) "
+    "VALUES (:run, :uid, 'ref', 'key', false, now())",
     "INSERT INTO eval_results (run_id, attribute_code, modality, engine_version) "
     "VALUES (:run, 'location', 'text', 'v1')",
     "INSERT INTO eval_labels (profile_id, attribute_code, true_value, modality) "
