@@ -14,7 +14,7 @@ from collections.abc import Iterable, Iterator
 from datetime import UTC, datetime
 
 from app.ingestion.base import Method, ParsedTextRecord, Platform
-from app.ingestion.bundle import read_members
+from app.ingestion.bundle import limit_values, read_members
 
 # Per member, the columns that hold what the user wrote.
 _TEXT_FIELDS: dict[str, tuple[str, ...]] = {
@@ -37,6 +37,11 @@ def _parse_date(raw: str) -> datetime | None:
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
 
 
+def _cell(row: list[str], column: int | None) -> str:
+    """The row's value in `column`; empty if the column is absent or the row is cut short."""
+    return row[column] if column is not None and column < len(row) else ""
+
+
 class RedditExportAdapter:
     """Reads a Reddit export; yields one record per comment and post."""
 
@@ -51,14 +56,21 @@ class RedditExportAdapter:
 
     def _records(self) -> Iterator[ParsedTextRecord]:
         for name, content in read_members("reddit", self._archive):
+            limit_values(content, (b",", b"\n"))
             text = content.decode("utf-8-sig")  # a spreadsheet re-save adds a byte-order mark
-            for row in csv.DictReader(io.StringIO(text, newline="")):
-                body = " ".join(part for field in _TEXT_FIELDS[name] if (part := row.get(field)))
+            # Not DictReader: it builds every column for every row, so a header with a million
+            # columns would make each two-byte row cost a million steps.
+            rows = csv.reader(io.StringIO(text, newline=""))
+            header = next(rows, [])
+            text_columns = [header.index(field) for field in _TEXT_FIELDS[name] if field in header]
+            date_column = header.index("date") if "date" in header else None
+            for row in rows:
+                body = " ".join(part for column in text_columns if (part := _cell(row, column)))
                 if not body.strip():
                     continue
                 own_text = _QUOTED_LINE.sub("", body).strip()
                 yield ParsedTextRecord(
                     text=own_text or body,
-                    posted_at=_parse_date(row.get("date") or ""),
+                    posted_at=_parse_date(_cell(row, date_column)),
                     is_subject_authored=bool(own_text),
                 )

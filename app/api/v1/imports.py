@@ -11,7 +11,8 @@ nothing is read until the caller has consent, and nothing is ever written to dis
 """
 
 import asyncio
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Iterator
+from contextlib import contextmanager
 from functools import lru_cache
 from typing import Annotated, Any, cast
 from uuid import UUID
@@ -51,7 +52,8 @@ from app.storage.base import ObjectStore
 router = APIRouter(prefix="/v1/imports", tags=["imports"])
 
 _MAX_FILES = 100
-_READ_TIMEOUT_SECONDS = 600  # a stalled client must not hold one of the upload slots forever
+_READ_TIMEOUT_SECONDS = 600
+_IDLE_TIMEOUT_SECONDS = 30  # a client that stopped sending must not keep its upload slot
 _MULTIPART_OVERHEAD_BYTES = 64 * 1024  # boundaries and part headers, on top of the files
 _TOO_LARGE = "The upload is over the size limit."
 _NOT_A_FORM = "Send multipart/form-data with a `platform` of `reddit` or `x` and at least one file."
@@ -94,10 +96,29 @@ _UPLOAD_RESPONSES: dict[int | str, dict[str, Any]] = {
 }
 
 
+class _UploadSlots:
+    """Bounds the memory that uploads can hold: a few at once, and one per user, so that nobody can
+    take every slot."""
+
+    def __init__(self, limit: int) -> None:
+        self._limit = limit
+        self._users: set[UUID] = set()
+
+    @contextmanager
+    def hold(self, user_id: UUID) -> Iterator[None]:
+        if user_id in self._users or len(self._users) >= self._limit:
+            raise UploadsBusy("Try again in a few seconds.")
+        self._users.add(user_id)
+        try:
+            yield
+        finally:
+            self._users.discard(user_id)
+
+
 @lru_cache(maxsize=1)
-def _upload_slots() -> asyncio.Semaphore:
-    """One per process: bounds the memory that uploads can hold."""
-    return asyncio.Semaphore(get_import_settings().max_concurrent)
+def _upload_slots() -> _UploadSlots:
+    """The process-wide slots."""
+    return _UploadSlots(get_import_settings().max_concurrent)
 
 
 class _InMemoryFormParser(MultiPartParser):
@@ -106,7 +127,8 @@ class _InMemoryFormParser(MultiPartParser):
 
 async def _capped(request: Request, max_bytes: int) -> AsyncGenerator[bytes, None]:
     received = 0
-    async for chunk in request.stream():
+    stream = request.stream()
+    while (chunk := await asyncio.wait_for(anext(stream, None), _IDLE_TIMEOUT_SECONDS)) is not None:
         received += len(chunk)
         if received > max_bytes:
             raise PayloadTooLarge(_TOO_LARGE)
@@ -191,10 +213,7 @@ async def create_import(
         engine, user_id=user_id, idempotency_key=idempotency_key
     )
     if accepted is None:
-        slots = _upload_slots()
-        if slots.locked():
-            raise UploadsBusy("Try again in a few seconds.")
-        async with slots:
+        with _upload_slots().hold(user_id):
             platform, bundle = await _receive_bundle(request, get_import_settings())
             accepted = await imports_service.stage_upload(
                 engine,

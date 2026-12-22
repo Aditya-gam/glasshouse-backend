@@ -15,14 +15,10 @@ from datetime import datetime
 from typing import Any
 
 from app.ingestion.base import Method, ParsedTextRecord, Platform
-from app.ingestion.bundle import read_members
+from app.ingestion.bundle import limit_values, read_members
 
 _RETWEET = re.compile(r"\b(?:RT|MT):?\s?@\w", re.IGNORECASE)
 _QUOTED_TWEET = re.compile(r"""["“]@\w{1,15}:[^"”]*(?:["”]|$)""")
-# JSON expands up to ~100x in memory, all at once, so its size is bounded before it is parsed.
-# Every value follows one of these characters. Real archives stay under 6M per 100 MB.
-_VALUE_MARKERS = (b",", b"{", b"[")
-_MAX_JSON_VALUES = 10_000_000
 _X_DATE_FORMAT = "%a %b %d %H:%M:%S %z %Y"  # e.g. "Wed Jan 15 12:34:56 +0000 2023"
 
 
@@ -54,11 +50,8 @@ class XArchiveAdapter:
         return self._records()
 
     def _records(self) -> Iterator[ParsedTextRecord]:
-        values = 0
         for _name, content in read_members("x", self._archive):
-            values += sum(content.count(marker) for marker in _VALUE_MARKERS)
-            if values > _MAX_JSON_VALUES:
-                raise ValueError("too many JSON values")
+            limit_values(content, (b",", b"{", b"["))
             for entry in _strip_js_wrapper(content.decode("utf-8")):
                 tweet = entry.get("tweet", entry)
                 text: str = tweet.get("full_text") or tweet.get("text") or ""

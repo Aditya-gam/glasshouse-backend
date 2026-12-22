@@ -29,6 +29,8 @@ _CENTRAL_ENTRY_MAGIC = b"PK\x01\x02"
 # zipfile inflates these in bounded steps; for bzip2 and LZMA it would inflate a chunk whole.
 _SAFE_COMPRESSION = frozenset({zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED})
 _CHUNK_BYTES = 64 * 1024
+# Parsed values cost up to ~100x their bytes in memory. Real exports hold under 6M per 100 MB.
+_MAX_VALUES = 10_000_000
 
 
 class UnusableUpload(ValueError):
@@ -121,6 +123,15 @@ def build_bundle(
     if not seen:
         raise UnusableUpload("No file from this platform's export was found in the upload.")
     return output.getvalue()
+
+
+def limit_values(content: bytes, separators: Sequence[bytes]) -> None:
+    """Raise `UploadTooLarge` if parsing `content` would create too many values.
+
+    Every value follows one of `separators`, so counting them bounds the parser's memory up front.
+    """
+    if sum(content.count(separator) for separator in separators) > _MAX_VALUES:
+        raise UploadTooLarge("The export holds too many values.")
 
 
 def read_members(platform: UploadPlatform, archive: bytes) -> Iterator[tuple[str, bytes]]:
