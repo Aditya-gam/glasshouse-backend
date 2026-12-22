@@ -371,32 +371,6 @@
         "title": "BenchmarkRead",
         "type": "object"
       },
-      "Body_create_import_v1_imports_post": {
-        "properties": {
-          "files": {
-            "items": {
-              "contentMediaType": "application/octet-stream",
-              "type": "string"
-            },
-            "title": "Files",
-            "type": "array"
-          },
-          "platform": {
-            "enum": [
-              "reddit",
-              "x"
-            ],
-            "title": "Platform",
-            "type": "string"
-          }
-        },
-        "required": [
-          "platform",
-          "files"
-        ],
-        "title": "Body_create_import_v1_imports_post",
-        "type": "object"
-      },
       "Candidate": {
         "properties": {
           "confirmed": {
@@ -2984,9 +2958,37 @@
     },
     "/v1/imports": {
       "get": {
-        "description": "The caller's imports, newest first, cursor-paginated (envelope, not a bare array).",
+        "description": "The caller's imports, newest first, cursor-paginated like `GET /v1/runs`.\n\n`cursor` is an opaque token from a prior page's `next_cursor`; a malformed one is a 422.",
         "operationId": "list_imports_v1_imports_get",
         "parameters": [
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 20,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          },
           {
             "in": "header",
             "name": "x-dev-user-id",
@@ -3083,7 +3085,7 @@
         ]
       },
       "post": {
-        "description": "Upload an export \u2192 an ingestion run (202 + run_id). Consent-gated; limits enforced in W2.",
+        "description": "Upload an export \u2192 an ingestion run (202 + run_id).\n\nSend the extracted files or the export's zip. 403 without `self_audit` consent, 413 over the\nsize limit, 503 with `Retry-After` when too many uploads are in progress. A repeated\n`Idempotency-Key` returns the original run without storing or processing the upload again.",
         "operationId": "create_import_v1_imports_post",
         "parameters": [
           {
@@ -3124,7 +3126,29 @@
           "content": {
             "multipart/form-data": {
               "schema": {
-                "$ref": "#/components/schemas/Body_create_import_v1_imports_post"
+                "properties": {
+                  "files": {
+                    "items": {
+                      "contentMediaType": "application/octet-stream",
+                      "type": "string"
+                    },
+                    "title": "Files",
+                    "type": "array"
+                  },
+                  "platform": {
+                    "enum": [
+                      "reddit",
+                      "x"
+                    ],
+                    "title": "Platform",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "platform",
+                  "files"
+                ],
+                "type": "object"
               }
             }
           },
@@ -3163,6 +3187,17 @@
             },
             "description": "Unauthorized"
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              },
+              "application/problem+json": {}
+            },
+            "description": "Forbidden"
+          },
           "404": {
             "content": {
               "application/json": {
@@ -3173,6 +3208,17 @@
               "application/problem+json": {}
             },
             "description": "Not Found"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              },
+              "application/problem+json": {}
+            },
+            "description": "Request Entity Too Large"
           },
           "422": {
             "content": {
@@ -3195,6 +3241,17 @@
               "application/problem+json": {}
             },
             "description": "Not Implemented"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              },
+              "application/problem+json": {}
+            },
+            "description": "Service Unavailable"
           }
         },
         "security": [
@@ -3210,6 +3267,7 @@
     },
     "/v1/imports/{import_id}": {
       "get": {
+        "description": "One import with its run's status; 404 if absent or another user's.",
         "operationId": "get_import_v1_imports__import_id__get",
         "parameters": [
           {

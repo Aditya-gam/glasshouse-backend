@@ -28,6 +28,7 @@ class DomainError(Exception):
     status_code: int = status.HTTP_400_BAD_REQUEST
     problem_type: str = "about:blank"
     title: str = "Request failed"
+    retry_after_seconds: int | None = None
 
     def __init__(self, detail: str | None = None) -> None:
         self.detail = detail
@@ -40,6 +41,31 @@ class NotFound(DomainError):
     status_code = status.HTTP_404_NOT_FOUND
     problem_type = f"{_PROBLEM_BASE}/not-found"
     title = "Not found"
+
+
+class PayloadTooLarge(DomainError):
+    """An upload is over a size or member limit."""
+
+    status_code = status.HTTP_413_CONTENT_TOO_LARGE
+    problem_type = f"{_PROBLEM_BASE}/payload-too-large"
+    title = "Upload too large"
+
+
+class UploadsBusy(DomainError):
+    """This process is already holding as many uploads as it may; the client should retry."""
+
+    status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+    problem_type = f"{_PROBLEM_BASE}/uploads-busy"
+    title = "Too many uploads in progress"
+    retry_after_seconds = 10
+
+
+class UnprocessableUpload(DomainError):
+    """An upload is well-formed HTTP but not an export we can read."""
+
+    status_code = status.HTTP_422_UNPROCESSABLE_CONTENT
+    problem_type = f"{_PROBLEM_BASE}/unprocessable-upload"
+    title = "Upload not readable"
 
 
 class NotImplementedYet(DomainError):
@@ -62,13 +88,16 @@ def _problem(
 
 async def _domain_handler(request: Request, exc: Exception) -> JSONResponse:
     err = cast(DomainError, exc)
-    return _problem(
+    response = _problem(
         status_code=err.status_code,
         title=err.title,
         problem_type=err.problem_type,
         detail=err.detail,
         instance=request.url.path,
     )
+    if err.retry_after_seconds is not None:
+        response.headers["Retry-After"] = str(err.retry_after_seconds)
+    return response
 
 
 async def _http_handler(request: Request, exc: Exception) -> JSONResponse:

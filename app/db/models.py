@@ -154,6 +154,11 @@ class ImportSource(_UuidPk, _Timestamped, Base):
     __tablename__ = "import_sources"
     __table_args__ = (
         CheckConstraint("method IN ('upload','connector','loader')", name="ck_import_method"),
+        UniqueConstraint("run_id", name="uq_import_sources_run_id"),
+        CheckConstraint("kept_count >= 0 AND dropped_count >= 0", name="ck_import_counts"),
+        CheckConstraint(
+            "(staging_object_ref IS NULL) = (staging_key_ct IS NULL)", name="ck_import_staging_pair"
+        ),
     )
 
     profile_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("profiles.id", ondelete="CASCADE"))
@@ -162,6 +167,13 @@ class ImportSource(_UuidPk, _Timestamped, Base):
     connected_account_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("connected_accounts.id", ondelete="SET NULL")
     )
+    run_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("runs.id", ondelete="SET NULL"))
+    # Null until the run finishes. Kept counts the subject's own items, new or already stored.
+    kept_count: Mapped[int | None] = mapped_column(Integer)
+    dropped_count: Mapped[int | None] = mapped_column(Integer)
+    # The encrypted upload waiting for the worker + its wrapped key; both null once it is deleted.
+    staging_object_ref: Mapped[str | None] = mapped_column(Text)
+    staging_key_ct: Mapped[bytes | None] = mapped_column(LargeBinary)
 
 
 class Item(_UuidPk, _Timestamped, Base):

@@ -1,7 +1,7 @@
 """M0.6 — Clerk JWT verification + the current-user dependency (valid → user, invalid → 401).
 
 `verify_token` is unit-tested with a real RS256 keypair and a mocked JWKS. The dependency is
-exercised over HTTP through a stub endpoint (`GET /v1/imports`): auth passing reaches the 501
+exercised over HTTP through a stub endpoint (`GET /v1/connectors`): auth passing reaches the 501
 stub; auth failing returns 401.
 """
 
@@ -146,7 +146,7 @@ async def test_bearer_jwt_resolves_user(
 ) -> None:
     _, _, clerk_user_id = auth_container
     monkeypatch.setattr(clerk, "verify_token", lambda token: clerk.ClerkClaims(clerk_user_id, None))
-    resp = await client.get("/v1/imports", headers={"Authorization": "Bearer x.y.z"})
+    resp = await client.get("/v1/connectors", headers={"Authorization": "Bearer x.y.z"})
     assert resp.status_code == 501  # auth passed → the contract-first stub
 
 
@@ -155,7 +155,7 @@ async def test_invalid_bearer_is_401(client: AsyncClient, monkeypatch: pytest.Mo
         raise clerk.AuthError("bad")
 
     monkeypatch.setattr(clerk, "verify_token", _raise)
-    resp = await client.get("/v1/imports", headers={"Authorization": "Bearer bad"})
+    resp = await client.get("/v1/connectors", headers={"Authorization": "Bearer bad"})
     assert resp.status_code == 401
 
 
@@ -163,14 +163,14 @@ async def test_unknown_user_is_401(client: AsyncClient, monkeypatch: pytest.Monk
     monkeypatch.setattr(
         clerk, "verify_token", lambda token: clerk.ClerkClaims("user_missing", None)
     )
-    resp = await client.get("/v1/imports", headers={"Authorization": "Bearer x.y.z"})
+    resp = await client.get("/v1/connectors", headers={"Authorization": "Bearer x.y.z"})
     assert resp.status_code == 401
 
 
 async def test_no_credentials_is_401(client: AsyncClient) -> None:
-    assert (await client.get("/v1/imports")).status_code == 401
+    assert (await client.get("/v1/connectors")).status_code == 401
 
 
 async def test_dev_header_fallback_still_works(client: AsyncClient) -> None:
-    resp = await client.get("/v1/imports", headers={"X-Dev-User-Id": str(uuid.uuid4())})
+    resp = await client.get("/v1/connectors", headers={"X-Dev-User-Id": str(uuid.uuid4())})
     assert resp.status_code == 501  # non-prod dev fallback → the stub
