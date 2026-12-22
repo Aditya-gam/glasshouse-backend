@@ -3,7 +3,7 @@
 Mirrors the attack worker: opens an RLS-scoped session on the app role, **re-checks consent**
 (revocation is immediate), resolves the master key locally (never via the queue), and executes the
 pre-created run to prove + persist one advise-only remediation. On failure the run is marked
-terminal; non-consent failures re-raise for arq retry/DLQ. Content/secrets are never logged.
+terminal; non-consent failures end the job with `JobFailed`. Content/secrets are never logged.
 """
 
 import logging
@@ -28,6 +28,7 @@ from app.services.consent import (
 from app.services.geocoding import default_geocoder
 from app.services.occupation import GatewayOccupationJudge
 from app.services.remediation import execute_remediation_run
+from app.workers.errors import JobFailed
 
 logger = logging.getLogger(__name__)
 
@@ -78,7 +79,7 @@ async def remediation_run(
                 "remediation run %s failed: %s", run_id, type(exc).__name__
             )  # type only, no PII
             await _mark_failed(conn, owner_uuid, run_uuid)
-            raise  # let arq retry with backoff, then dead-letter
+            raise JobFailed(type(exc).__name__) from None  # never the original: it can hold content
 
 
 async def _mark_failed(conn: AsyncConnection, owner_uuid: UUID, run_uuid: UUID) -> None:

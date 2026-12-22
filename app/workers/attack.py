@@ -3,7 +3,7 @@
 Opens an RLS-scoped session on the app role, **re-checks consent** (revocation is immediate, so the
 gate runs at execution too, not only at enqueue), builds the real dependencies, and executes the
 pre-created run. Secrets never travel through the queue — the worker resolves the master key locally
-(env/KMS). On failure the run is marked terminal; non-consent failures re-raise for arq retry/DLQ.
+(env/KMS). On failure the run is marked terminal; non-consent failures end the job with `JobFailed`.
 """
 
 import logging
@@ -27,6 +27,7 @@ from app.services.consent import (
 from app.services.geocoding import default_geocoder
 from app.services.inference import execute_attack_run
 from app.services.occupation import GatewayOccupationJudge
+from app.workers.errors import JobFailed
 
 logger = logging.getLogger(__name__)
 
@@ -65,7 +66,7 @@ async def attack_run(ctx: dict[Any, Any], run_id: str, owner_user_id: str) -> No
                 "attack run %s failed: %s", run_id, type(exc).__name__
             )  # type only, no PII
             await _mark_failed(conn, owner_uuid, run_uuid)
-            raise  # let arq retry with backoff, then dead-letter
+            raise JobFailed(type(exc).__name__) from None  # never the original: it can hold content
 
 
 async def _mark_failed(conn: AsyncConnection, owner_uuid: UUID, run_uuid: UUID) -> None:

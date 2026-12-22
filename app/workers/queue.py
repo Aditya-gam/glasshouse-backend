@@ -28,3 +28,4 @@ class WorkerSettings:
     functions = [attack_run, remediation_run]
     redis_settings = _redis_settings()
     max_tries = 3  # retries-with-backoff, then dead-letter (run-lifecycle.md)
+    keep_result = 0  # nobody reads results; a kept one could outlive the account it is about
