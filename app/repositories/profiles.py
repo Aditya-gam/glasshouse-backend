@@ -11,21 +11,27 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 
 
 async def get_or_create_self_profile(conn: AsyncConnection, owner_user_id: UUID) -> UUID:
-    """Return the user's `self` profile id, creating it on first ingestion."""
-    result = await conn.execute(
-        text("SELECT id FROM profiles WHERE user_id = :uid AND type = 'self'"),
-        {"uid": owner_user_id},
-    )
-    row = result.first()
-    if row is not None:
-        existing: UUID = row[0]
+    """Return the user's `self` profile id, creating it on first use.
+
+    When two first requests meet, the second insert waits for the first transaction. If that one
+    commits, the insert does nothing and the second read finds its row.
+    """
+    find = text("SELECT id FROM profiles WHERE user_id = :uid AND type = 'self'")
+    existing: UUID | None = (await conn.execute(find, {"uid": owner_user_id})).scalar_one_or_none()
+    if existing is not None:
         return existing
     result = await conn.execute(
-        text("INSERT INTO profiles (type, user_id) VALUES ('self', :uid) RETURNING id"),
+        text(
+            "INSERT INTO profiles (type, user_id) VALUES ('self', :uid) "
+            "ON CONFLICT (user_id) WHERE type = 'self' DO NOTHING RETURNING id"
+        ),
         {"uid": owner_user_id},
     )
-    created: UUID = result.scalar_one()
-    return created
+    created: UUID | None = result.scalar_one_or_none()
+    if created is not None:
+        return created
+    winner: UUID = (await conn.execute(find, {"uid": owner_user_id})).scalar_one()
+    return winner
 
 
 async def list_profile_ids(

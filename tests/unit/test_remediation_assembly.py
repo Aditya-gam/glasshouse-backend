@@ -2,12 +2,22 @@
 
 from decimal import Decimal
 
-from app.api.v1.remediation_assembly import assemble_remediation
+from app.api.v1.remediation_assembly import assemble_cant_break, assemble_remediation
 from app.api.v1.schemas import Reliability
 from app.repositories.remediations import FrontierRow
 
 _BEFORE = Reliability(point=0.86, lo=0.80, hi=0.90)
 _ITEMS = {"a": "I live near Seattle"}
+_MAP = {
+    bucket: Decimal(reliability)
+    for bucket, reliability in (
+        (0.8, "0.70"),
+        (0.9, "0.75"),
+        (0.2, "0.15"),
+        (0.1, "0.05"),
+        (0.3, "0.25"),
+    )
+}
 
 
 def _row(
@@ -42,6 +52,7 @@ def _row(
         value_recovery_after=not flip,
         utility_score={"utility_score": 0.75, "meaning": "mostly"},
         is_decoy=is_decoy,
+        evaluator_engine_version="adversary_v1",
     )
 
 
@@ -49,19 +60,18 @@ def test_proven_frontier_maps_options_and_edits() -> None:
     rows = [_row("minimal"), _row("stronger"), _row("remove", action="remove")]
 
     rem = assemble_remediation(
-        attribute="location", value="Seattle, WA", before=_BEFORE, rows=rows, item_texts=_ITEMS
+        attribute="location", value="Seattle, WA", rows=rows, item_texts=_ITEMS, calibration=_MAP
     )
 
     assert rem.status == "proven"  # an option clears the floor AND flips recovery
     assert [o.key for o in rem.options] == ["minimal", "stronger", "remove"]
-    assert rem.target.before == _BEFORE
+    assert rem.target.before == Reliability(point=0.70, lo=0.70, hi=0.75)
     assert rem.target.value == "Seattle, WA"
 
     minimal = rem.options[0]
     assert minimal.truthful is True
     assert minimal.recovered is False
-    assert minimal.after.point == 0.20
-    assert minimal.after.lo == 0.10  # from ci_after
+    assert minimal.after == Reliability(point=0.15, lo=0.05, hi=0.25)  # calibrated, not 0.20
     assert minimal.utility == 75
     assert minimal.utility_label == "Mostly preserved"
     edit = minimal.edits[0]
@@ -79,7 +89,7 @@ def test_within_noise_when_no_option_is_proven() -> None:
     rows = [_row("minimal", significant=False, flip=False)]
 
     rem = assemble_remediation(
-        attribute="location", value="Seattle, WA", before=_BEFORE, rows=rows, item_texts=_ITEMS
+        attribute="location", value="Seattle, WA", rows=rows, item_texts=_ITEMS, calibration=_MAP
     )
 
     assert rem.status == "within_noise"  # options exist but none is a proven win
@@ -91,7 +101,7 @@ def test_significant_drop_without_a_recovery_flip_is_within_noise() -> None:
     rows = [_row("minimal", significant=True, flip=False)]
 
     rem = assemble_remediation(
-        attribute="location", value="Seattle, WA", before=_BEFORE, rows=rows, item_texts=_ITEMS
+        attribute="location", value="Seattle, WA", rows=rows, item_texts=_ITEMS, calibration=_MAP
     )
 
     assert rem.status == "within_noise"
@@ -103,16 +113,14 @@ def test_recovery_flip_that_does_not_clear_the_floor_is_within_noise() -> None:
     rows = [_row("minimal", significant=False, flip=True)]
 
     rem = assemble_remediation(
-        attribute="location", value="Seattle, WA", before=_BEFORE, rows=rows, item_texts=_ITEMS
+        attribute="location", value="Seattle, WA", rows=rows, item_texts=_ITEMS, calibration=_MAP
     )
 
     assert rem.status == "within_noise"
 
 
 def test_empty_frontier_is_cant_break() -> None:
-    rem = assemble_remediation(
-        attribute="location", value="Seattle, WA", before=_BEFORE, rows=[], item_texts={}
-    )
+    rem = assemble_cant_break(attribute="location", value="Seattle, WA", before=_BEFORE)
 
     assert rem.status == "cant_break"
     assert rem.options == []
@@ -123,7 +131,7 @@ def test_decoy_option_is_flagged_and_carries_the_misled_value() -> None:
     rows = [_row("decoy", is_decoy=True, action="decoy", misled="Portland, OR")]
 
     rem = assemble_remediation(
-        attribute="location", value="Seattle, WA", before=_BEFORE, rows=rows, item_texts=_ITEMS
+        attribute="location", value="Seattle, WA", rows=rows, item_texts=_ITEMS, calibration=_MAP
     )
 
     decoy = rem.options[0]

@@ -4,6 +4,7 @@ Real Postgres (app role + RLS), the real S3 adapter on SeaweedFS, and the worker
 the job the route queued. Only Redis and the embedding model are faked.
 """
 
+import asyncio
 import io
 import json
 import logging
@@ -32,6 +33,7 @@ from app.api.deps import (
 from app.core.config import ImportSettings, StorageSettings, get_database_settings
 from app.main import app
 from app.retrieval.embedder import EMBEDDING_DIM
+from app.services.imports import stage_upload
 from app.storage.s3 import S3ObjectStore
 from app.workers import ingestion as ingestion_worker
 
@@ -451,6 +453,50 @@ async def test_large_upload_never_touches_the_disk(
     resp = await _upload(client, user_id, "x", [("tweets.js", _tweets(0, "a" * 3_000_000))])
 
     assert (resp.status_code, temp_files) == (202, [])
+
+
+async def test_simultaneous_first_uploads_share_one_profile(
+    app_engine: AsyncEngine,
+    owner_engine: AsyncEngine,
+    object_store: S3ObjectStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two API processes, so the per-process upload slot can't keep them apart."""
+    user_id = await _seed_user(owner_engine)
+    real_put = object_store.put
+
+    async def slow_put(key: str, data: bytes) -> None:
+        await asyncio.sleep(0.3)  # keeps the first upload uncommitted while the second one runs
+        await real_put(key, data)
+
+    monkeypatch.setattr(object_store, "put", slow_put)
+
+    await asyncio.gather(
+        *(
+            stage_upload(
+                app_engine,
+                owner_engine,
+                object_store,
+                user_id=user_id,
+                platform="x",
+                bundle=b"bundle",
+                idempotency_key=None,
+                master_key=_MASTER_KEY,
+            )
+            for _ in range(2)
+        )
+    )
+
+    async with owner_engine.connect() as conn:
+        result = await conn.execute(
+            text(
+                "SELECT p.id, count(s.id) FROM profiles p "
+                "LEFT JOIN import_sources s ON s.profile_id = p.id "
+                "WHERE p.user_id = :u AND p.type = 'self' GROUP BY p.id"
+            ),
+            {"u": user_id},
+        )
+        assert [row[1] for row in result] == [2]  # one profile, holding both uploads
 
 
 async def test_another_users_imports_are_out_of_reach(

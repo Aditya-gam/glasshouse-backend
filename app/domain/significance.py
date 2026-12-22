@@ -26,7 +26,7 @@ _HI_PERCENTILE = 97.5
 
 @dataclass(frozen=True)
 class Interval:
-    """A calibrated point estimate with a bootstrap confidence interval (all 0..1)."""
+    """A point estimate with a bootstrap confidence interval (all 0..1), in the samples' scale."""
 
     point: float
     lo: float

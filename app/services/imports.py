@@ -69,10 +69,10 @@ class AcceptedImport:
 
 
 def _run_key(user_id: UUID, idempotency_key: str) -> str:
-    """The run key for a client's `Idempotency-Key`: per user and per endpoint, of fixed length.
+    """The run key for a client's `Idempotency-Key`: per endpoint, of fixed length.
 
-    `runs.idempotency_key` is unique across all users, so the raw header would let one user's key
-    collide with another's, or match a run of a different type.
+    `runs.idempotency_key` is unique per user, across every run type, so the raw header could match
+    a run of a different type. The user id stays in the hash so that existing keys keep matching.
     """
     return hashlib.sha256(f"import:{user_id}:{idempotency_key}".encode()).hexdigest()
 
@@ -82,7 +82,9 @@ async def _find_accepted(
 ) -> AcceptedImport | None:
     if idempotency_key is None:
         return None
-    run = await runs_repo.get_run_by_idempotency_key(conn, _run_key(user_id, idempotency_key))
+    run = await runs_repo.get_run_by_idempotency_key(
+        conn, user_id, _run_key(user_id, idempotency_key)
+    )
     return None if run is None else AcceptedImport(run_id=run.id, status=run.status, created=False)
 
 

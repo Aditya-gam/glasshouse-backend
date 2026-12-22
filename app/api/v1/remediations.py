@@ -2,8 +2,9 @@
 
 `GET /v1/remediations/{id}` reads one remediation **run**'s frontier (the id is the `run_id` from
 `POST /v1/runs {type:"remediation"}`); `?inference_id=` lists the frontier(s) for an inference, and
-synthesizes a `cant_break` result when a run localized nothing. Each option carries its proven
-`after` reliability + value-recovery, the utility, and the original/edited text (the FE diffs).
+synthesizes a `cant_break` result when a run localized nothing. Each option says whether the value
+can still be recovered, the utility, and the original/edited text (the FE diffs). Reliabilities are
+calibrated or null: the adversary's raw confidence is never returned.
 Advise-only: responses are suggestions + proven deltas; the product never applies them. Not logged.
 A special-category (Art. 9) target is readable only under valid `art9_inference` consent; without it
 the remediation reads as absent, since the edits alone would reveal what was inferred.
@@ -18,11 +19,12 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 
 from app.api.deps import get_current_user, get_scoped_session
 from app.api.errors import NotFound
-from app.api.v1.remediation_assembly import assemble_remediation
+from app.api.v1.remediation_assembly import assemble_cant_break, assemble_remediation
 from app.api.v1.schemas import Reliability, RemediationRead
 from app.db.crypto import get_master_key
 from app.domain.eval_match import render_value
 from app.domain.output_schema import AttributeCode, AttributeValue
+from app.repositories import calibration as calibration_repo
 from app.repositories import inferences as inferences_repo
 from app.repositories import items as items_repo
 from app.repositories import remediations as remediations_repo
@@ -31,7 +33,6 @@ from app.services.consent import has_special_category_consent
 router = APIRouter(prefix="/v1/remediations", tags=["remediations"])
 
 _VALUE_ADAPTER: TypeAdapter[AttributeValue] = TypeAdapter(AttributeValue)
-_ZERO = Reliability(point=0.0, lo=0.0, hi=0.0)
 
 
 def _rendered_value(attribute_code: str, value: dict[str, object]) -> str:
@@ -54,18 +55,18 @@ async def _assemble_run(
     rows = await remediations_repo.list_frontier_by_run(conn, run_id, master_key)
     items = await items_repo.list_items_with_text(conn, target.profile_id, master_key)
     item_texts = {str(item.id): item.text for item in items}
-    # the before endpoint is shared across options (measured once) — take it from any row.
-    before = Reliability(
-        point=float(rows[0].confidence_before),
-        lo=float(rows[0].ci_before.get("lo", rows[0].confidence_before)),
-        hi=float(rows[0].ci_before.get("hi", rows[0].confidence_before)),
+    # one run measures every option with one adversary, so any row names the engine.
+    calibration = await calibration_repo.get_reliability_by_bucket(
+        conn,
+        engine_version=rows[0].evaluator_engine_version or "",
+        attribute_code=target.attribute_code,
     )
     return assemble_remediation(
         attribute=target.attribute_code,
         value=_rendered_value(target.attribute_code, target.value),
-        before=before,
         rows=rows,
         item_texts=item_texts,
+        calibration=calibration,
     )
 
 
@@ -119,14 +120,12 @@ async def list_remediations(
     before = (
         Reliability(point=float(reliability), lo=float(reliability), hi=float(reliability))
         if reliability is not None
-        else _ZERO
+        else None
     )
     return [
-        assemble_remediation(
+        assemble_cant_break(
             attribute=target.attribute_code,
             value=_rendered_value(target.attribute_code, target.value),
             before=before,
-            rows=[],
-            item_texts={},
         )
     ]

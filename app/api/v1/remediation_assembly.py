@@ -7,6 +7,7 @@ could not be localized (no options). The FE receives each option's original + ed
 computes the highlight diff itself (segs is left unset). Content is never logged.
 """
 
+from collections.abc import Mapping
 from decimal import Decimal
 from typing import Any, Literal, cast
 
@@ -17,6 +18,7 @@ from app.api.v1.schemas import (
     Reliability,
     RemediationRead,
 )
+from app.domain.calibration import calibrate_interval
 from app.repositories.remediations import FrontierRow
 
 _OptionKey = Literal["minimal", "stronger", "remove", "decoy"]
@@ -41,14 +43,17 @@ _UTILITY_LABEL: dict[str, str] = {
 }
 
 
-def _reliability(interval: dict[str, Any], point: Decimal) -> Reliability:
-    """A Reliability from a persisted {point, lo, hi} interval (degenerate point on a miss)."""
+def _reliability(
+    interval: dict[str, Any], point: Decimal, calibration: Mapping[float, Decimal]
+) -> Reliability | None:
+    """The calibrated form of a persisted raw {point, lo, hi}, or None: the raw is never shown."""
     p = float(point)
-    return Reliability(
-        point=float(interval.get("point", p)),
-        lo=float(interval.get("lo", p)),
-        hi=float(interval.get("hi", p)),
+    calibrated = calibrate_interval(
+        (p, float(interval.get("lo", p)), float(interval.get("hi", p))), calibration
     )
+    if calibrated is None:
+        return None
+    return Reliability(point=calibrated[0], lo=calibrated[1], hi=calibrated[2])
 
 
 def _utility_int(utility_score: dict[str, Any]) -> int | None:
@@ -82,7 +87,9 @@ def _edits(row: FrontierRow, item_texts: dict[str, str]) -> list[DefendEdit]:
     return edits
 
 
-def _option(row: FrontierRow, item_texts: dict[str, str]) -> DefendOptionRead:
+def _option(
+    row: FrontierRow, item_texts: dict[str, str], calibration: Mapping[float, Decimal]
+) -> DefendOptionRead:
     return DefendOptionRead(
         key=cast(_OptionKey, row.option_key),
         name=_OPTION_NAME.get(row.option_key, row.option_key),
@@ -90,7 +97,7 @@ def _option(row: FrontierRow, item_texts: dict[str, str]) -> DefendOptionRead:
         truthful=not row.is_decoy,
         opt_in=True if row.is_decoy else None,
         remove=True if row.action == "remove" else None,
-        after=_reliability(row.ci_after, row.confidence_after),
+        after=_reliability(row.ci_after, row.confidence_after, calibration),
         recovered=row.value_recovery_after,
         misled=row.misled_value,
         utility=_utility_int(row.utility_score),
@@ -99,10 +106,8 @@ def _option(row: FrontierRow, item_texts: dict[str, str]) -> DefendOptionRead:
     )
 
 
-def _status(rows: list[FrontierRow]) -> Literal["proven", "within_noise", "cant_break"]:
-    """proven if any option is a proven win; within_noise if options exist but none is; else cant_break."""  # noqa: E501
-    if not rows:
-        return "cant_break"
+def _status(rows: list[FrontierRow]) -> Literal["proven", "within_noise"]:
+    """proven if any option is a proven win, else within_noise."""
     return "proven" if any(_flips(row) for row in rows) else "within_noise"
 
 
@@ -110,13 +115,35 @@ def assemble_remediation(
     *,
     attribute: str,
     value: str,
-    before: Reliability,
     rows: list[FrontierRow],
     item_texts: dict[str, str],
+    calibration: Mapping[float, Decimal],
 ) -> RemediationRead:
-    """Shape the persisted frontier into the advise-only `RemediationRead` (target + options)."""
+    """Shape a persisted frontier into the advise-only `RemediationRead` (target + options).
+
+    `calibration` is the adversary's map. While it is empty every reliability is null; once the
+    adversary is benchmarked, the same frontiers read as calibrated.
+    """
+    first = rows[0]  # the before endpoint is measured once and shared by every option
     return RemediationRead(
         status=_status(rows),
+        target=DefendTarget(
+            attribute=attribute,
+            value=value,
+            before=_reliability(first.ci_before, first.confidence_before, calibration),
+            recovered=first.value_recovery_before,
+        ),
+        options=[_option(row, item_texts, calibration) for row in rows],
+    )
+
+
+def assemble_cant_break(
+    *, attribute: str, value: str, before: Reliability | None
+) -> RemediationRead:
+    """The honest result when no edit was found. `before` is the inference's own reliability, from
+    the attack engine: the adversary measured nothing here, so `recovered` stays null."""
+    return RemediationRead(
+        status="cant_break",
         target=DefendTarget(attribute=attribute, value=value, before=before),
-        options=[_option(row, item_texts) for row in rows],
+        options=[],
     )

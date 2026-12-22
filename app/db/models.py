@@ -132,7 +132,12 @@ class Consent(_UuidPk, Base):
 # ---------------------------------------------------------------- ingestion --
 class Profile(_UuidPk, _Timestamped, Base):
     __tablename__ = "profiles"
-    __table_args__ = (CheckConstraint("type IN ('self','synthpai')", name="ck_profiles_type"),)
+    __table_args__ = (
+        CheckConstraint("type IN ('self','synthpai')", name="ck_profiles_type"),
+        Index(
+            "uq_profiles_self_user", "user_id", unique=True, postgresql_where=text("type = 'self'")
+        ),
+    )
 
     type: Mapped[str] = mapped_column(Text)
     user_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
@@ -262,12 +267,16 @@ class Run(_UuidPk, _Timestamped, Base):
         CheckConstraint(
             "type IN ('attack','eval','remediation','ingestion','export')", name="ck_runs_type"
         ),
+        # Per user, not global: a profile belongs to one user, who has one `self` profile.
+        UniqueConstraint(
+            "profile_id", "idempotency_key", name="uq_runs_profile_id_idempotency_key"
+        ),
     )
 
     profile_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("profiles.id", ondelete="CASCADE"))
     type: Mapped[str] = mapped_column(Text)
     status: Mapped[str] = mapped_column(run_status_t)
-    idempotency_key: Mapped[str | None] = mapped_column(Text, unique=True)
+    idempotency_key: Mapped[str | None] = mapped_column(Text)
     attempts: Mapped[int] = mapped_column(Integer, server_default=text("0"))
     error: Mapped[str | None] = mapped_column(Text)
     engine_version: Mapped[str | None] = mapped_column(Text)
