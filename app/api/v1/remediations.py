@@ -5,6 +5,8 @@
 synthesizes a `cant_break` result when a run localized nothing. Each option carries its proven
 `after` reliability + value-recovery, the utility, and the original/edited text (the FE diffs).
 Advise-only: responses are suggestions + proven deltas; the product never applies them. Not logged.
+A special-category (Art. 9) target is readable only under valid `art9_inference` consent; without it
+the remediation reads as absent, since the edits alone would reveal what was inferred.
 """
 
 from typing import Annotated, cast
@@ -24,6 +26,7 @@ from app.domain.output_schema import AttributeCode, AttributeValue
 from app.repositories import inferences as inferences_repo
 from app.repositories import items as items_repo
 from app.repositories import remediations as remediations_repo
+from app.services.consent import has_special_category_consent
 
 router = APIRouter(prefix="/v1/remediations", tags=["remediations"])
 
@@ -36,20 +39,19 @@ def _rendered_value(attribute_code: str, value: dict[str, object]) -> str:
 
 
 async def _assemble_run(
-    conn: AsyncConnection, run_id: UUID, master_key: str
+    conn: AsyncConnection, run_id: UUID, master_key: str, *, allow_art9: bool
 ) -> RemediationRead | None:
-    """Assemble one run's frontier, or None when the run produced no options (not readable)."""
-    rows = await remediations_repo.list_frontier_by_run(conn, run_id, master_key)
-    if not rows:
-        return None
+    """Assemble one run's frontier, or None when it has no options or its target is masked."""
     inference_id = await remediations_repo.get_run_inference_id(conn, run_id)
-    target = (
-        None
-        if inference_id is None
-        else await inferences_repo.get_inference_target(conn, inference_id, master_key)
+    if inference_id is None:
+        return None
+    # the target first: when it is masked, no edit or item text is decrypted at all.
+    target = await inferences_repo.get_inference_target(
+        conn, inference_id, master_key, include_special_category=allow_art9
     )
     if target is None or target.value is None:
         return None
+    rows = await remediations_repo.list_frontier_by_run(conn, run_id, master_key)
     items = await items_repo.list_items_with_text(conn, target.profile_id, master_key)
     item_texts = {str(item.id): item.text for item in items}
     # the before endpoint is shared across options (measured once) — take it from any row.
@@ -74,7 +76,12 @@ async def get_remediation(
     user_id: Annotated[UUID, Depends(get_current_user)],
 ) -> RemediationRead:
     """One remediation run's proven frontier (`remediation_id` = the run id). 404 if absent."""
-    result = await _assemble_run(conn, remediation_id, get_master_key())
+    result = await _assemble_run(
+        conn,
+        remediation_id,
+        get_master_key(),
+        allow_art9=await has_special_category_consent(conn),
+    )
     if result is None:
         raise NotFound("remediation not found")
     return result
@@ -94,12 +101,18 @@ async def list_remediations(
     if inference_id is None:
         return []
     master_key = get_master_key()
+    allow_art9 = await has_special_category_consent(conn)
     run_ids = await remediations_repo.latest_remediation_run_ids(conn, inference_id)
     if run_ids:
-        assembled = [await _assemble_run(conn, run_id, master_key) for run_id in run_ids]
+        assembled = [
+            await _assemble_run(conn, run_id, master_key, allow_art9=allow_art9)
+            for run_id in run_ids
+        ]
         return [result for result in assembled if result is not None]
     # no proven options persisted → surface the honest cant_break for the (existing) target.
-    target = await inferences_repo.get_inference_target(conn, inference_id, master_key)
+    target = await inferences_repo.get_inference_target(
+        conn, inference_id, master_key, include_special_category=allow_art9
+    )
     if target is None or target.value is None:
         return []
     reliability = await inferences_repo.get_inference_reliability(conn, inference_id)

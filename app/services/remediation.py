@@ -475,7 +475,11 @@ async def execute_remediation_run(
     if not await runs_repo.set_run_status_where(conn, run_id, "running", allowed_from=("queued",)):
         return  # not claimable (canceled before pickup, or already running)
     started = time.monotonic()
-    target = await inferences_repo.get_inference_target(conn, target_inference_id, master_key)
+    # Unmasked so an Art. 9 target reaches the check below and fails the run, instead of looking
+    # like an abstention and ending as "succeeded".
+    target = await inferences_repo.get_inference_target(
+        conn, target_inference_id, master_key, include_special_category=True
+    )
     if target is None or target.value is None:
         # missing/RLS-hidden, or the inference abstained → nothing to remediate.
         await runs_repo.set_run_status_where(
