@@ -82,7 +82,9 @@ async def _find_accepted(
 ) -> AcceptedImport | None:
     if idempotency_key is None:
         return None
-    run = await runs_repo.get_run_by_idempotency_key(conn, _run_key(user_id, idempotency_key))
+    run = await runs_repo.get_run_by_idempotency_key(
+        conn, user_id, _run_key(user_id, idempotency_key)
+    )
     return None if run is None else AcceptedImport(run_id=run.id, status=run.status, created=False)
 
 

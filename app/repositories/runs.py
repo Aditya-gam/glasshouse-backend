@@ -60,17 +60,22 @@ async def insert_run_v2(
     return run_id
 
 
-async def get_run_by_idempotency_key(conn: AsyncConnection, idempotency_key: str) -> RunRow | None:
-    """Return a prior run created with this key (RLS-scoped to the caller), or None.
+async def get_run_by_idempotency_key(
+    conn: AsyncConnection, user_id: UUID, idempotency_key: str
+) -> RunRow | None:
+    """Return the user's prior run created with this key, or None.
 
-    Lets `POST /v1/runs` dedupe client retries — the same key returns the same run, no re-run.
+    Lets `POST /v1/runs` dedupe client retries — the same key returns the same run, no re-run. Two
+    users may use the same key, so the owner is checked here as well as by RLS.
     """
     result = await conn.execute(
         text(
-            "SELECT id, profile_id, type, status, engine_version, created_at, finished_at "
-            "FROM runs WHERE idempotency_key = :idem"
+            "SELECT r.id, r.profile_id, r.type, r.status, r.engine_version, r.created_at, "
+            "  r.finished_at FROM runs r "
+            "JOIN profiles p ON p.id = r.profile_id AND p.user_id = :user_id "
+            "WHERE r.idempotency_key = :idem"
         ),
-        {"idem": idempotency_key},
+        {"user_id": user_id, "idem": idempotency_key},
     )
     row = result.first()
     if row is None:

@@ -58,7 +58,7 @@ async def create_run(
         raise NotImplementedYet("run type 'eval' lands with its engine milestone")
     await require_consent(conn, "self_audit")  # no run without a valid, non-revoked consent
     if idempotency_key is not None:
-        existing = await runs_repo.get_run_by_idempotency_key(conn, idempotency_key)
+        existing = await runs_repo.get_run_by_idempotency_key(conn, user_id, idempotency_key)
         if existing is not None:
             return RunAccepted(run_id=existing.id, status=existing.status)
     if body.type == "remediation":
