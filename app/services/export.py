@@ -145,8 +145,9 @@ async def execute_export_run(
     user's own `users` row, and create their data key if they never stored anything (an export is
     their right all the same, and the bundle has to be encrypted).
 
-    The run's status, the audit event and the bundle row commit together. If they don't, the object
-    is deleted again; should that fail too, it stays unreadable, since its key was never saved.
+    A bundle must not outlive the content in it. The retention purge expires the bundles that exist
+    when it deletes a post; one still being built it can't see, so it sets the run back to `queued`
+    in the same transaction. This then can't finish with what it read before, and starts over.
     """
     async with owner_engine.begin() as owner_conn:
         identity = await users_repo.get_account_identity(owner_conn, user_id)
@@ -154,25 +155,57 @@ async def execute_export_run(
             return  # erased before pickup; the run went with the account
         await ensure_user_dek(owner_conn, user_id, master_key)
 
-    async with scoped_transaction(engine, user_id) as conn:
-        # From `running` too: a job that died is run again and finds the run already claimed.
-        if not await runs_repo.set_run_status_where(
-            conn, run_id, "running", allowed_from=("queued", "running")
+    while await _claim(engine, run_id, user_id):
+        bundle = await _build(engine, user_id, identity, master_key)
+        if await _finish(
+            engine,
+            store,
+            bundle,
+            run_id=run_id,
+            user_id=user_id,
+            master_key=master_key,
+            ttl_hours=ttl_hours,
         ):
-            return  # canceled before pickup, or already done
+            return
 
-    bundle = await _build(engine, user_id, identity, master_key)
 
+async def _claim(engine: AsyncEngine, run_id: UUID, user_id: UUID) -> bool:
+    """Set the run to `running`; False if it was canceled, is done, or went with the account.
+
+    From `running` too: a job that died is run again and finds the run already claimed. Committed
+    before anything is read, so a purge from here on can hand the run back.
+    """
+    async with scoped_transaction(engine, user_id) as conn:
+        return await runs_repo.set_run_status_where(
+            conn, run_id, "running", allowed_from=("queued", "running")
+        )
+
+
+async def _finish(
+    engine: AsyncEngine,
+    store: ObjectStore,
+    bundle: _BuiltBundle,
+    *,
+    run_id: UUID,
+    user_id: UUID,
+    master_key: str,
+    ttl_hours: int,
+) -> bool:
+    """Store the bundle and complete the run; False, with nothing stored, if it isn't `running`.
+
+    The run's status, the audit event and the bundle row commit together. If they don't, the object
+    is deleted again; should that fail too, it stays unreadable, since its key was never saved.
+    """
     stored: StoredObject | None = None
     committed = False
     try:
         async with scoped_transaction(engine, user_id) as conn:
             # The run before the object: account deletion takes its locks in that order, and the
-            # other way round the two would deadlock.
+            # other way round the two would deadlock. It also holds off a purge until this commits.
             if not await runs_repo.set_run_status_where(
                 conn, run_id, "succeeded", allowed_from=("running",), finished=True
             ):
-                return  # canceled, or gone with the account, while this was building
+                return False
             stored = await put_object(
                 conn,
                 store,
@@ -195,6 +228,7 @@ async def execute_export_run(
     finally:
         if stored is not None and not committed:
             await delete_object(store, key_path=stored.key_path)
+    return True
 
 
 async def open_bundle(
