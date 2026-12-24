@@ -7,7 +7,7 @@ worker, fail-closed in every environment:
   - **Separation chain** — `profiler ≠ anonymizer ≠ feedback_adversary ≠ adversary ≠ judge` resolve
     to distinct models, so the defend proof is never graded by the model the edit was tuned to beat
     (defend/text-remediation.md §1). In the `claude` profile all five are Claude models: a
-    different model that never sees the edit, not another company's.
+    different model that is not told what was edited, not another company's.
   - **Key boundary** — no provider key, and not the proxy's admin key, is readable by the app.
 
 The map mirrors `gateway/config*.yaml`, the proxy's routing: changing a slot's model means updating
