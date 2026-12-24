@@ -8,6 +8,7 @@ crypto/RLS gates now run on the production schema (test_crypto, test_rls_isolati
 `object_store` is the real S3 adapter on an empty bucket in a session-scoped SeaweedFS.
 """
 
+import os
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 from typing import Any
@@ -26,6 +27,11 @@ from testcontainers.postgres import PostgresContainer
 
 from app.core.config import StorageSettings, get_deleted_login_settings
 from app.storage.s3 import S3ObjectStore
+
+# The contract tests start the app for real, and it refuses to start without valid keys. Set here,
+# not read from a developer's `.env`, so the suite runs the same without one, as in CI.
+os.environ["MASTER_KEY"] = "c0" * 32
+os.environ["DELETED_LOGIN_HASH_KEY"] = "d0" * 32
 
 _PG_IMAGE = "pgvector/pgvector:pg16"
 _COMPOSE_FILE = Path(__file__).parent.parent / "docker-compose.yml"
@@ -101,7 +107,7 @@ async def s3(storage_settings: StorageSettings) -> AsyncIterator[Any]:
 @pytest.fixture
 def deleted_login_key(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """Configure the hash key that creating or deleting a Clerk login needs."""
-    monkeypatch.setenv("DELETED_LOGIN_HASH_KEY", "test-deleted-login-key")
+    monkeypatch.setenv("DELETED_LOGIN_HASH_KEY", "d1" * 32)
     get_deleted_login_settings.cache_clear()
     yield
     get_deleted_login_settings.cache_clear()

@@ -10,6 +10,7 @@ UI prototype live in the hub repo.
 ```bash
 make sync        # install dependencies (uv)
 make hooks       # install the pre-commit git hooks (once)
+cp .env.example .env   # once; then set MASTER_KEY (openssl rand -hex 32), the API and the worker need it to start
 make dev         # Postgres + Redis + SeaweedFS + worker + hot-reload API → http://localhost:8000/healthz
 make test        # pytest (spins real Postgres + SeaweedFS via testcontainers — Docker must be running)
 make check       # ruff (lint+format) + mypy --strict

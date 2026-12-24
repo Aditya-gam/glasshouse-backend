@@ -23,14 +23,26 @@ from app.api.v1 import (
     webhooks,
 )
 from app.api.v1.schemas import Problem
-from app.core.config import get_app_settings, get_cors_settings, get_gateway_settings
+from app.core.config import (
+    get_app_settings,
+    get_auth_settings,
+    get_cors_settings,
+    get_gateway_settings,
+)
+from app.db.crypto import get_master_key
 from app.db.session import dispose_engines, get_session
 from app.gateway.slots import assert_no_provider_keys, assert_slot_separation
+from app.services.deleted_logins import get_hash_key
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    """Process-lifetime resources; fail closed on a gateway-separation violation at startup."""
+    """Process-lifetime resources; no start on a bad key or a gateway-separation violation."""
+    get_master_key()
+    auth = get_auth_settings()
+    if auth.clerk_jwks_url or auth.clerk_webhook_secret:
+        # Needed for every Clerk sign-up and deletion: find out now, not when someone tries one.
+        get_hash_key()
     assert_no_provider_keys(get_app_settings().environment)
     assert_slot_separation(get_gateway_settings().gateway_profile)
     # The arq enqueue pool is created lazily on first use (deps.get_arq_pool) so startup never

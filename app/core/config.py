@@ -43,7 +43,10 @@ class RedisSettings(BaseSettings):
 
 
 class CryptoSettings(BaseSettings):
-    """Field-encryption master key (env MASTER_KEY). MVP env key → KMS-derived in prod."""
+    """Field-encryption master key (env MASTER_KEY). MVP env key → KMS-derived in prod.
+
+    Its format is checked in `app.db.crypto`, not here: a pydantic error would print the value.
+    """
 
     model_config = _ENV
 

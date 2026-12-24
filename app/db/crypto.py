@@ -13,22 +13,18 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from app.core.config import get_crypto_settings
-
-
-class MasterKeyUnavailableError(RuntimeError):
-    """The field-encryption master key is not configured — callers must fail closed."""
+from app.core.keys import require_random_key
 
 
 def get_master_key() -> str:
     """Return the field-encryption master key (the bound parameter for the crypto functions).
 
     The KMS-unwrap seam: MVP returns the env ``MASTER_KEY``; in prod the KMS-wrapped master key
-    is decrypted in memory here and never stored. Raises if unavailable.
+    is decrypted in memory here and never stored. Raises `InvalidKeyError` unless it is a random
+    256-bit key in hex: the crypto functions don't stretch it (migration 0019), so a guessable one
+    would leave every user's data key open to guessing.
     """
-    key = get_crypto_settings().master_key
-    if not key:
-        raise MasterKeyUnavailableError("MASTER_KEY is not configured")
-    return key
+    return require_random_key("MASTER_KEY", get_crypto_settings().master_key)
 
 
 async def provision_user_dek(conn: AsyncConnection, user_id: UUID, master_key: str) -> None:

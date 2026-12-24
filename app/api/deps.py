@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from app.auth import clerk
 from app.core.config import get_app_settings
+from app.core.keys import InvalidKeyError
 from app.db import crypto
 from app.db.rls import set_rls_context
 from app.db.session import app_engine
@@ -82,10 +83,10 @@ async def get_current_user(
 
 
 def get_master_key() -> str:
-    """The field-encryption master key (via the crypto KMS-unwrap seam); 500 if not configured."""
+    """The field-encryption master key (via the crypto KMS-unwrap seam); 500 if it is not valid."""
     try:
         return crypto.get_master_key()
-    except crypto.MasterKeyUnavailableError:
+    except InvalidKeyError:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="server misconfigured"
         ) from None
