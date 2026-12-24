@@ -28,7 +28,7 @@ from app.db.rls import set_rls_context
 from app.main import app
 from app.repositories import consents as consents_repo
 
-_VERSION = "2026-10-12"
+_VERSION = "2026-12-22"
 _ATTACK = {"type": "attack", "params": {}}
 _NOT_GRANTED = {"granted": False, "policy_version": None, "granted_at": None}
 
@@ -153,7 +153,7 @@ async def test_new_account_has_no_consent_and_names_the_current_policy(
         },
         "retention": "retain",
         "connected_accounts": [],
-        "current_policy_version": "2026-10-12",
+        "current_policy_version": "2026-12-22",
     }
 
 
@@ -294,7 +294,7 @@ async def test_grant_supersedes_a_consent_given_for_an_older_policy(
     assert len(await _audit_events(owner_engine, user)) == 1
 
 
-@pytest.mark.parametrize("version", ["2026-10-11", "2026-10-13", "", " 2026-10-12", "\x00"])
+@pytest.mark.parametrize("version", ["2026-10-12", "2026-12-23", "", " 2026-12-22", "\x00"])
 async def test_grant_for_another_policy_version_is_409_and_writes_nothing(
     client: AsyncClient, owner_engine: AsyncEngine, version: str
 ) -> None:

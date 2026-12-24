@@ -148,7 +148,7 @@ class ConsentSettings(BaseSettings):
 
     model_config = _ENV
 
-    current_policy_version: str = Field(default="2026-10-12", min_length=1)
+    current_policy_version: str = Field(default="2026-12-22", min_length=1)
 
 
 class CorsSettings(BaseSettings):

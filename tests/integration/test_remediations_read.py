@@ -346,7 +346,7 @@ async def test_special_category_target_is_hidden_once_art9_consent_is_revoked(
         f"/v1/remediations?inference_id={inference_id}",
         f"/v1/remediations/{run_id}",
     )
-    grant = {"purpose": "art9_inference", "policy_version": "2026-10-12"}
+    grant = {"purpose": "art9_inference", "policy_version": "2026-12-22"}
 
     await client.post("/v1/account/consents", json=grant, headers=headers)
     consented = await client.get(list_url, headers=headers)
