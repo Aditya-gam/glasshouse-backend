@@ -6,11 +6,10 @@ pre-created run. Secrets never travel through the queue — the worker resolves 
 (env/KMS). On failure the run is marked terminal; non-consent failures end the job with `JobFailed`.
 """
 
+import asyncio
 import logging
 from typing import Any
 from uuid import UUID
-
-from sqlalchemy.ext.asyncio import AsyncConnection
 
 from app.db import crypto
 from app.db.rls import set_rls_context
@@ -31,6 +30,11 @@ from app.workers.errors import JobFailed
 
 logger = logging.getLogger(__name__)
 
+# A few model calls, each of which may take minutes.
+_DEADLINE_SECONDS = 1800
+# Later than ours: arq's own timeout cancels the task, which would leave the run open for good.
+ATTACK_TIMEOUT_SECONDS = _DEADLINE_SECONDS + 60
+
 
 async def attack_run(ctx: dict[Any, Any], run_id: str, owner_user_id: str) -> None:
     """Execute a queued attack run; `ctx` is arq's job context. No content/secrets are logged."""
@@ -40,7 +44,7 @@ async def attack_run(ctx: dict[Any, Any], run_id: str, owner_user_id: str) -> No
     failure: str | None = None
     async with app_engine.connect() as conn:
         try:
-            async with conn.begin():
+            async with asyncio.timeout(_DEADLINE_SECONDS), conn.begin():
                 await set_rls_context(conn, owner_uuid)
                 run = await runs_repo.get_run(conn, run_uuid)
                 if run is None or run.status == "canceled":
@@ -61,22 +65,22 @@ async def attack_run(ctx: dict[Any, Any], run_id: str, owner_user_id: str) -> No
                 )
         except ConsentRequiredError:
             logger.warning("attack run %s blocked: consent revoked", run_id)
-            await _mark_failed(conn, owner_uuid, run_uuid)  # terminal, not retried
+            await _mark_failed(owner_uuid, run_uuid)  # terminal, not retried
         except Exception as exc:
             failure = type(exc).__name__  # the type only: the error itself can hold content
         # Outside the handler, so an error raised from here on can't carry the original along.
         if failure is not None:
             logger.error("attack run %s failed: %s", run_id, failure)
-            await _mark_failed(conn, owner_uuid, run_uuid)
+            await _mark_failed(owner_uuid, run_uuid)
             raise JobFailed(failure)
 
 
-async def _mark_failed(conn: AsyncConnection, owner_uuid: UUID, run_uuid: UUID) -> None:
-    """Mark the run failed in a fresh transaction (the work transaction has rolled back).
+async def _mark_failed(owner_uuid: UUID, run_uuid: UUID) -> None:
+    """Mark the run failed on a new connection: a deadline may have cut the work one mid-query.
 
     Only from queued/running — a run canceled in the meantime stays canceled.
     """
-    async with conn.begin():
+    async with app_engine.begin() as conn:
         await set_rls_context(conn, owner_uuid)
         await runs_repo.set_run_status_where(
             conn, run_uuid, "failed", allowed_from=("queued", "running"), finished=True

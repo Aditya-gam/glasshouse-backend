@@ -14,7 +14,7 @@ from arq.worker import func
 
 from app.core.config import get_redis_settings
 from app.gateway.slots import assert_gateway_safe
-from app.workers.attack import attack_run
+from app.workers.attack import ATTACK_TIMEOUT_SECONDS, attack_run
 from app.workers.export import export_run
 from app.workers.ingestion import (
     INGESTION_MAX_TRIES,
@@ -23,7 +23,7 @@ from app.workers.ingestion import (
     staging_sweep,
 )
 from app.workers.purge import purge_expired
-from app.workers.remediation import remediation_run
+from app.workers.remediation import REMEDIATION_TIMEOUT_SECONDS, remediation_run
 
 
 def _redis_settings() -> RedisSettings:
@@ -44,8 +44,8 @@ class WorkerSettings:
     """arq worker entrypoint — each function is a thin wrapper that calls its service."""
 
     functions = [
-        attack_run,
-        remediation_run,
+        func(attack_run, timeout=ATTACK_TIMEOUT_SECONDS),
+        func(remediation_run, timeout=REMEDIATION_TIMEOUT_SECONDS),
         func(ingestion_run, timeout=INGESTION_TIMEOUT_SECONDS, max_tries=INGESTION_MAX_TRIES),
         export_run,
     ]
