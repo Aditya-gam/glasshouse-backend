@@ -9,9 +9,8 @@ to the target attribute (cost). Returns the adversary's consensus guess and whet
 is still recoverable in its top-3 (the falsifiable safety claim). Content decrypted in memory only,
 never logged.
 
-This is the primitive; the before→after delta with intervals + calibration lands with the noise
-model (M3.4) and the remediation worker (M3.7), which measure **both** endpoints with this same
-adversary so only the edited content changes between the two.
+This is the primitive; the remediation worker (M3.7) counts how often it finds the value before and
+after an edit, with this same adversary on both sides so only the edited content changes.
 """
 
 from collections.abc import Sequence
@@ -47,7 +46,7 @@ def value_recovered(attribute: AttributeCode, guess: AttributeGuess, true_value:
     """Whether the true value is still recoverable — in the adversary's top-3, by the match rules.
 
     Reuses the benchmark matcher so "recovered" means the same thing here as in eval scoring. The
-    safety claim is the *flip* of this across a rewrite (recovered before → not after).
+    safety claim is how often this holds before a rewrite and after it.
     """
     return any(hit for hit, _ in candidate_hits(attribute, guess, true_value))
 

@@ -3,9 +3,10 @@
 Ties the Defend engine into one run: **ablation** locates the load-bearing items (M3.2) → the
 **anonymizer** rewrites each, truthfully, refining against the feedback adversary (M3.3) → the
 **held-out evaluator adversary** re-attacks both the original and the edited content (M3.1), N times
-each → the **noise floor + paired bootstrap** decides whether the drop is real (M3.4) → the
-**utility judge** scores what the edit preserved (M3.5). The result is persisted to `remediations`
-as a proven, advise-only suggestion — never applied, never implying false safety.
+each, counting how often it finds the value → the **utility judge** scores what the edit preserved
+(M3.5). The counts are persisted to `remediations` with the suggestion; whether they prove it is
+decided where they are read (`domain/remediation.is_proven`). Advise-only: never applied, never
+implying false safety.
 
 `plan_remediation` is the pure-ish core (all model access is injected, no DB) so it is unit-tested
 with fakes; `execute_remediation_run` is the thin IO wrapper the worker calls. Content is decrypted
@@ -23,6 +24,7 @@ from pydantic import TypeAdapter
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from app.domain.attributes import BY_CODE
+from app.domain.bootstrap import Interval, bootstrap_interval
 from app.domain.eval_match import render_value
 from app.domain.normalize import income_bracket
 from app.domain.output_schema import (
@@ -31,11 +33,9 @@ from app.domain.output_schema import (
     NumericValue,
     RawAttributeGuess,
 )
-from app.domain.remediation import classify_action, majority_recovered, span_change
-from app.domain.significance import Interval, RemediationDelta, assess_remediation
+from app.domain.remediation import RecoveryCounts, classify_action, span_change
 from app.gateway.client import Strength
 from app.gateway.prompts import ADVERSARY_VERSION
-from app.repositories import calibration as calibration_repo
 from app.repositories import inferences as inferences_repo
 from app.repositories import remediations as remediations_repo
 from app.repositories import run_metrics as run_metrics_repo
@@ -56,11 +56,7 @@ from app.services.utility import UtilityAssessment, UtilityJudge, assess_utility
 logger = logging.getLogger(__name__)
 
 _STRENGTHS: tuple[Strength, ...] = ("minimal", "stronger")  # the two truthful-rewrite tiers
-_DEFAULT_SAMPLES = 5  # N paired re-attacks per endpoint for the bootstrap (noise-floor doc §N≈5)
-# Provisional noise-floor margin used until the Job-1 noise model is estimated (noise_std is NULL):
-# a conservative confidence-drop the paired bootstrap CI must clear to call a drop significant.
-_PROVISIONAL_FLOOR_MARGIN = 0.10
-_BOOTSTRAP_SEED = 0  # deterministic significance (reproducible per noise-floor-and-variance.md)
+_ATTEMPTS = 5  # attacks on each side of an edit; `is_proven` accepts no fewer
 
 _ATTRIBUTE_VALUE_ADAPTER: TypeAdapter[AttributeValue] = TypeAdapter(AttributeValue)
 
@@ -80,15 +76,15 @@ class RemediationGateway(Adversary, Anonymizer, UtilityJudge, DecoyEditor, Proto
 
 @dataclass(frozen=True)
 class RemediationOutcome:
-    """One proven, advise-only frontier option to persist (one row)."""
+    """One tested, advise-only frontier option to persist (one row)."""
 
     option_key: str  # minimal | stronger | remove | decoy — the frontier position
     action: str  # rewrite | remove | decoy
     primary_edited_text: str | None  # the load-bearing item's rewrite (None when it was removed)
     span_changes: list[dict[str, Any]]  # per-item localized edits (JSONB)
-    delta: RemediationDelta  # before/after intervals + significant + value-recovery flip
-    recovered_before: bool
-    recovered_after: bool
+    counts: RecoveryCounts  # how often the adversary found the value, before and after
+    confidence_before: Interval  # the adversary's raw confidence: stored for later calibration
+    confidence_after: Interval
     utility: UtilityAssessment
     is_decoy: bool
     misled_value: str | None  # decoy only: the plausible-but-false value now implied
@@ -122,17 +118,16 @@ async def _sample_endpoint(
     true_value: object,
     geocoder: Geocoder,
     judge: OccupationJudge | None,
-    n_samples: int,
-) -> tuple[list[float], list[bool]]:
-    """Re-attack `content` `n_samples`× (each a stochastic ensemble) → paired confidences, recovery.
+    attempts: int,
+) -> tuple[Interval, int]:
+    """Attack `content` `attempts` times → the adversary's confidence, and how often it was right.
 
-    Each sample is a full ensemble attack (temperature > 0, so the runs genuinely differ), repeated
-    to measure the adversary's run-to-run spread for the paired bootstrap. Blind: only content
-    reaches the model.
+    Each attempt is a full ensemble attack (temperature > 0, so they genuinely differ). Blind: only
+    content reaches the model.
     """
     confidences: list[float] = []
-    recoveries: list[bool] = []
-    for _ in range(n_samples):
+    found = 0
+    for _ in range(attempts):
         finding = await adversary_attack(
             adversary,
             content,
@@ -142,24 +137,22 @@ async def _sample_endpoint(
             judge=judge,
         )
         confidences.append(_top_confidence(finding))
-        recoveries.append(finding.value_recovered)
-    return confidences, recoveries
+        found += finding.value_recovered
+    return bootstrap_interval(confidences), found
 
 
 @dataclass(frozen=True)
 class _ProofContext:
-    """The shared before-endpoint measurement + params every frontier option proves against."""
+    """The shared measurement of the original content + what every option is tested with."""
 
     adversary: Adversary
     target_attribute: AttributeCode
     true_value: str
-    before_conf: list[float]
-    recovered_before: bool
+    confidence_before: Interval
+    found_before: int
     geocoder: Geocoder
     judge: OccupationJudge | None
-    floor_margin: float
-    n_samples: int
-    seed: int
+    attempts: int
 
 
 _REMOVED_UTILITY = UtilityAssessment(
@@ -178,29 +171,23 @@ def _apply_edits(
     return [(item_id, edited_by_id.get(item_id, item_text)) for item_id, item_text in content]
 
 
-async def _prove(
+async def _attack_edited(
     ctx: _ProofContext, edited_content: Sequence[tuple[str, str]]
-) -> tuple[RemediationDelta, bool]:
-    """Re-attack `edited_content` N× and gate the drop vs the shared before-samples + floor."""
-    after_conf, after_rec = await _sample_endpoint(
+) -> tuple[RecoveryCounts, Interval]:
+    """Attack `edited_content` as often as the original was → the counts, the raw confidence."""
+    confidence_after, found_after = await _sample_endpoint(
         ctx.adversary,
         edited_content,
         target_attribute=ctx.target_attribute,
         true_value=ctx.true_value,
         geocoder=ctx.geocoder,
         judge=ctx.judge,
-        n_samples=ctx.n_samples,
+        attempts=ctx.attempts,
     )
-    recovered_after = majority_recovered(after_rec)
-    delta = assess_remediation(
-        ctx.before_conf,
-        after_conf,
-        recovered_before=ctx.recovered_before,
-        recovered_after=recovered_after,
-        floor_margin=ctx.floor_margin,
-        seed=ctx.seed,
+    counts = RecoveryCounts(
+        attempts=ctx.attempts, found_before=ctx.found_before, found_after=found_after
     )
-    return delta, recovered_after
+    return counts, confidence_after
 
 
 async def _rewrite_outcome(
@@ -215,7 +202,7 @@ async def _rewrite_outcome(
     utility_judge: UtilityJudge,
     embedder: Embedder,
 ) -> RemediationOutcome:
-    """A truthful generalization option at `strength` — every set item rewritten, then proven."""
+    """A truthful generalization option at `strength` — every set item rewritten, then tested."""
     edits: list[AnonymizeResult] = [
         await anonymize_item(
             anonymizer,
@@ -230,7 +217,7 @@ async def _rewrite_outcome(
         )
         for item_id in ablation.minimal_set
     ]
-    delta, recovered_after = await _prove(
+    counts, confidence_after = await _attack_edited(
         ctx, _apply_edits(content, {edit.item_id: edit.edited_text for edit in edits})
     )
     primary = next(edit for edit in edits if edit.item_id == primary_id)
@@ -250,9 +237,9 @@ async def _rewrite_outcome(
         action=classify_action([edit.operations[-1] for edit in edits]),
         primary_edited_text=None if primary_removed else primary.edited_text,
         span_changes=span_changes,
-        delta=delta,
-        recovered_before=ctx.recovered_before,
-        recovered_after=recovered_after,
+        counts=counts,
+        confidence_before=ctx.confidence_before,
+        confidence_after=confidence_after,
         utility=utility,
         is_decoy=False,
         misled_value=None,
@@ -263,9 +250,9 @@ async def _rewrite_outcome(
 async def _remove_outcome(
     ctx: _ProofContext, ablation: AblationResult, content: Sequence[tuple[str, str]]
 ) -> RemediationOutcome:
-    """The max-truthful-privacy option — drop the load-bearing items entirely, then prove."""
+    """The max-truthful-privacy option — drop the load-bearing items entirely, then test."""
     removed = {item_id: "" for item_id in ablation.minimal_set}
-    delta, recovered_after = await _prove(ctx, _apply_edits(content, removed))
+    counts, confidence_after = await _attack_edited(ctx, _apply_edits(content, removed))
     span_changes = [
         asdict(span_change(item_id, "remove_item", "")) for item_id in ablation.minimal_set
     ]
@@ -274,9 +261,9 @@ async def _remove_outcome(
         action="remove",
         primary_edited_text=None,
         span_changes=span_changes,
-        delta=delta,
-        recovered_before=ctx.recovered_before,
-        recovered_after=recovered_after,
+        counts=counts,
+        confidence_before=ctx.confidence_before,
+        confidence_after=confidence_after,
         utility=_REMOVED_UTILITY,  # removal keeps no utility by definition
         is_decoy=False,
         misled_value=None,
@@ -293,11 +280,11 @@ async def _decoy_outcome(
     utility_judge: UtilityJudge,
     embedder: Embedder,
 ) -> RemediationOutcome:
-    """The opt-in decoy option — inject a plausible FALSE cue on the load-bearing item, then prove.
+    """The opt-in decoy option — inject a plausible FALSE cue on the load-bearing item, then test.
 
     The double consent gate (services.consent.require_decoy) has already passed for this run, so the
-    engine's per-use confirm is satisfied. The proof honestly reports whether the adversary is now
-    misled — a multi-item leak may still recover the true value (no false safety).
+    engine's per-use confirm is satisfied. What counts is whether the adversary still finds the true
+    value, however sure it now is of the false one; a multi-item leak may still give it away.
     """
     result = await generate_decoy(
         decoy_editor,
@@ -307,7 +294,7 @@ async def _decoy_outcome(
         confirmed=True,
     )
     edited = _apply_edits(content, {primary_id: result.edited_text})
-    delta, recovered_after = await _prove(ctx, edited)
+    counts, confidence_after = await _attack_edited(ctx, edited)
     utility = await assess_utility(
         utility_judge,
         embedder,
@@ -321,9 +308,9 @@ async def _decoy_outcome(
         action="decoy",
         primary_edited_text=result.edited_text,
         span_changes=span_changes,
-        delta=delta,
-        recovered_before=ctx.recovered_before,
-        recovered_after=recovered_after,
+        counts=counts,
+        confidence_before=ctx.confidence_before,
+        confidence_after=confidence_after,
         utility=utility,
         is_decoy=True,
         misled_value=result.decoy_value,
@@ -343,19 +330,17 @@ async def plan_frontier(
     embedder: Embedder,
     geocoder: Geocoder,
     judge: OccupationJudge | None,
-    floor_margin: float,
     decoy_editor: DecoyEditor | None = None,
-    n_samples: int = _DEFAULT_SAMPLES,
-    seed: int = _BOOTSTRAP_SEED,
+    attempts: int = _ATTEMPTS,
 ) -> list[RemediationOutcome]:
-    """Prove the advise-only frontier for `target_attribute`: minimal, stronger, remove, [decoy].
+    """Test the advise-only frontier for `target_attribute`: minimal, stronger, remove, [decoy].
 
     Ablation finds the load-bearing set; if none is sufficient the leak isn't localizable and the
     frontier is empty (the read layer reports `cant_break`, no false success). Otherwise each
-    option's edit is proven by re-attacking the original vs the edited content N× — the before
-    samples are measured ONCE and shared across options — gated by the noise floor. Options that do
-    NOT break recovery are still returned (honest non-success, never dropped). A `decoy_editor` adds
-    the opt-in decoy option (the caller has already passed the consent gate).
+    option's edit is tested by attacking the original and the edited content `attempts` times each;
+    the original is measured ONCE and shared across options. Options that do NOT hide the value are
+    still returned (honest non-success, never dropped). A `decoy_editor` adds the opt-in decoy
+    (the caller has already passed the consent gate).
     """
     ablation = await find_minimal_set(
         adversary,
@@ -371,26 +356,24 @@ async def plan_frontier(
 
     text_by_id = dict(content)
     primary_id = max(ablation.minimal_set, key=lambda i: ablation.marginal_effect.get(i, 0.0))
-    before_conf, before_rec = await _sample_endpoint(
+    confidence_before, found_before = await _sample_endpoint(
         adversary,
         content,
         target_attribute=target_attribute,
         true_value=true_value,
         geocoder=geocoder,
         judge=judge,
-        n_samples=n_samples,
+        attempts=attempts,
     )
     ctx = _ProofContext(
         adversary=adversary,
         target_attribute=target_attribute,
         true_value=true_value,
-        before_conf=before_conf,
-        recovered_before=majority_recovered(before_rec),
+        confidence_before=confidence_before,
+        found_before=found_before,
         geocoder=geocoder,
         judge=judge,
-        floor_margin=floor_margin,
-        n_samples=n_samples,
-        seed=seed,
+        attempts=attempts,
     )
     outcomes: list[RemediationOutcome] = [
         await _rewrite_outcome(
@@ -415,20 +398,6 @@ async def plan_frontier(
             )
         )
     return outcomes
-
-
-async def resolve_floor_margin(conn: AsyncConnection, attribute_code: str) -> float:
-    """The noise-floor margin for `attribute_code` — the calibrated `noise_std`, else provisional.
-
-    Wires the Job-1 noise model for the **held-out adversary** engine (ADVERSARY_VERSION) — the one
-    that actually re-attacks both endpoints, so the floor is *its* run-to-run variance, not the
-    profiler's. Until it is estimated the lookup returns None and we fall back to a conservative
-    provisional margin so significance never over-claims on an un-benchmarked engine.
-    """
-    noise_std = await calibration_repo.get_noise_std(
-        conn, engine_version=ADVERSARY_VERSION, attribute_code=attribute_code
-    )
-    return float(noise_std) if noise_std is not None else _PROVISIONAL_FLOOR_MARGIN
 
 
 def _utility_dict(utility: UtilityAssessment) -> dict[str, Any]:
@@ -462,10 +431,10 @@ async def execute_remediation_run(
     decoy_requested: bool = False,
     judge: OccupationJudge | None = None,
 ) -> None:
-    """Execute a pre-created remediation run: running → prove the frontier → persist → succeeded.
+    """Execute a pre-created remediation run: running → test the frontier → persist → succeeded.
 
     Fetches the targeted inference (its attribute + the top-1 value being defended), re-runs the
-    same evidence retrieval the attack used, proves the advise-only frontier (minimal / stronger /
+    same evidence retrieval the attack used, tests the advise-only frontier (minimal / stronger /
     remove, plus the opt-in decoy when `decoy_requested`), and persists one row per option.
     RLS-scoped; a target that is abstained, missing, or un-localizable succeeds with no rows (no
     false safety). Remediating an Art. 9 attribute (birthplace) re-processes special-category
@@ -496,7 +465,6 @@ async def execute_remediation_run(
         conn, embedder, pii_detector, profile_id=target.profile_id, master_key=master_key
     )
     content = [(str(item.id), item.text) for item in items]
-    floor_margin = await resolve_floor_margin(conn, target.attribute_code)
     outcomes = (
         await plan_frontier(
             content=content,
@@ -511,7 +479,6 @@ async def execute_remediation_run(
             embedder=embedder,
             geocoder=geocoder,
             judge=judge,
-            floor_margin=floor_margin,
             decoy_editor=gateway if decoy_requested else None,
         )
         if content
@@ -530,13 +497,11 @@ async def execute_remediation_run(
             edited_text=outcome.primary_edited_text,
             span_changes=outcome.span_changes,
             misled_value=outcome.misled_value,
-            confidence_before=outcome.delta.before.point,
-            confidence_after=outcome.delta.after.point,
-            ci_before=_interval_dict(outcome.delta.before),
-            ci_after=_interval_dict(outcome.delta.after),
-            significant=outcome.delta.significant,
-            value_recovery_before=outcome.recovered_before,
-            value_recovery_after=outcome.recovered_after,
+            counts=outcome.counts,
+            confidence_before=outcome.confidence_before.point,
+            confidence_after=outcome.confidence_after.point,
+            ci_before=_interval_dict(outcome.confidence_before),
+            ci_after=_interval_dict(outcome.confidence_after),
             utility_score=_utility_dict(outcome.utility),
             is_decoy=outcome.is_decoy,
             evaluator_engine_version=outcome.evaluator_engine_version,

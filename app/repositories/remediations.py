@@ -16,6 +16,8 @@ from uuid import UUID
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection
 
+from app.domain.remediation import RecoveryCounts
+
 
 async def insert_remediation(
     conn: AsyncConnection,
@@ -30,36 +32,33 @@ async def insert_remediation(
     edited_text: str | None,
     span_changes: list[dict[str, Any]],
     misled_value: str | None,
+    counts: RecoveryCounts,
     confidence_before: float,
     confidence_after: float,
     ci_before: Mapping[str, float],
     ci_after: Mapping[str, float],
-    significant: bool,
-    value_recovery_before: bool,
-    value_recovery_after: bool,
     utility_score: Mapping[str, Any],
     is_decoy: bool,
     evaluator_engine_version: str,
 ) -> UUID:
-    """Insert one proven remediation; `edited_text` is encrypted at rest (NULL stays NULL).
+    """Insert one tested remediation; `edited_text` is encrypted at rest (NULL stays NULL).
 
-    The before/after are the held-out evaluator adversary's **raw** confidences + bootstrap
-    intervals, never shown to the user as they are; `significant` is the noise-floor verdict and
-    `value_recovery_*` the top-3 flip — the honest, advise-only claim the frontier renders. JSONB
-    columns are bound + cast, never built.
+    `counts` is how often the held-out adversary found the value: the claim the frontier makes
+    follows from it. The confidences are the adversary's **raw** ones + bootstrap intervals, never
+    shown to the user as they are. JSONB columns are bound + cast, never built.
     """
     result = await conn.execute(
         text(
             "INSERT INTO remediations ("
             "  profile_id, inference_id, run_id, action, option_key, edited_text_ct, "
             "  span_changes, misled_value, confidence_before, confidence_after, ci_before, "
-            "  ci_after, significant, value_recovery_before, value_recovery_after, utility_score, "
+            "  ci_after, attempts, found_before, found_after, utility_score, "
             "  is_decoy, evaluator_engine_version"
             ") VALUES ("
             "  :profile_id, :inference_id, :run_id, :action, :option_key, "
             "  encrypt_field(:owner, :edited_text, :mk), CAST(:span_changes AS jsonb), "
             "  :misled_value, :conf_before, :conf_after, CAST(:ci_before AS jsonb), "
-            "  CAST(:ci_after AS jsonb), :significant, :vr_before, :vr_after, "
+            "  CAST(:ci_after AS jsonb), :attempts, :found_before, :found_after, "
             "  CAST(:utility AS jsonb), :is_decoy, :ev"
             ") RETURNING id"
         ),
@@ -78,9 +77,9 @@ async def insert_remediation(
             "conf_after": Decimal(str(confidence_after)),
             "ci_before": json.dumps(dict(ci_before)),
             "ci_after": json.dumps(dict(ci_after)),
-            "significant": significant,
-            "vr_before": value_recovery_before,
-            "vr_after": value_recovery_after,
+            "attempts": counts.attempts,
+            "found_before": counts.found_before,
+            "found_after": counts.found_after,
             "utility": json.dumps(dict(utility_score)),
             "is_decoy": is_decoy,
             "ev": evaluator_engine_version,
@@ -107,9 +106,7 @@ class FrontierRow:
     confidence_after: Decimal
     ci_before: dict[str, Any]
     ci_after: dict[str, Any]
-    significant: bool
-    value_recovery_before: bool
-    value_recovery_after: bool
+    counts: RecoveryCounts | None  # None on rows written before attempts were counted
     utility_score: dict[str, Any]
     is_decoy: bool
     evaluator_engine_version: str | None  # the engine whose calibration applies
@@ -126,9 +123,11 @@ def _to_frontier_row(row: Any) -> FrontierRow:
         confidence_after=row[6],
         ci_before=row[7] or {},
         ci_after=row[8] or {},
-        significant=row[9],
-        value_recovery_before=row[10],
-        value_recovery_after=row[11],
+        counts=(
+            None
+            if row[9] is None
+            else RecoveryCounts(attempts=row[9], found_before=row[10], found_after=row[11])
+        ),
         utility_score=row[12] or {},
         is_decoy=row[13],
         evaluator_engine_version=row[14],
@@ -149,7 +148,7 @@ async def list_frontier_by_run(
             "  CASE WHEN edited_text_ct IS NOT NULL "
             "       THEN decrypt_field(app_user_id(), edited_text_ct, :mk)::text ELSE NULL END, "
             "  span_changes, misled_value, confidence_before, confidence_after, ci_before, "
-            "  ci_after, significant, value_recovery_before, value_recovery_after, utility_score, "
+            "  ci_after, attempts, found_before, found_after, utility_score, "
             "  is_decoy, evaluator_engine_version "
             "FROM remediations WHERE run_id = :run "
             "ORDER BY array_position("

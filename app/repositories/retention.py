@@ -9,6 +9,7 @@ The user's own words live in more places than `items`. This module is the list o
   - `remediations.edited_text_ct`, `remediations.span_changes[].replacement`
                                      suggested rewrites, mostly the original text
   - `export_bundles`                 a finished export holds a copy of everything above
+  - an export still being built      holds the same copy, in the worker's memory
 
 What stays is the finding: its values, reliability, scores, the user's answers, and which post each
 piece of evidence pointed to. A new column that can hold the user's words has to be added here.
@@ -68,6 +69,14 @@ UPDATE export_bundles SET expires_at = now()
 WHERE owner_user_id = :user_id AND expires_at > now() AND EXISTS ({_EXPIRED})
 """  # noqa: S608 — constants
 
+# An export reads its data long before it records a bundle, so one being built has no row to expire.
+# It can only finish while its run is `running`: this makes it start over and read the data again.
+_RESTART_EXPORTS = f"""
+UPDATE runs SET status = 'queued'
+WHERE type = 'export' AND status = 'running' AND EXISTS ({_EXPIRED})
+  AND profile_id IN (SELECT id FROM profiles WHERE user_id = :user_id)
+"""  # noqa: S608 — constants
+
 _DELETE_POSTS = "DELETE FROM items WHERE owner_user_id = :user_id AND expires_at <= now()"
 
 
@@ -121,6 +130,7 @@ async def delete_expired_content(conn: AsyncConnection, user_id: UUID) -> int:
         _FORGET_REASONING,
         _FORGET_REWRITES,
         _EXPIRE_EXPORTS,
+        _RESTART_EXPORTS,
     ):
         await conn.execute(text(statement), params)
     result = await conn.execute(text(_DELETE_POSTS), params)  # last: the others look posts up here

@@ -1,9 +1,9 @@
 """Pure assembly of the defend-screen `RemediationRead` from persisted frontier rows (M3.8).
 
 No IO: the router fetches the rows + target + original item texts, then this shapes them into the
-DTO. `status` is honest — `proven` only when an option both clears the noise floor and flips the
-value-recovery, `within_noise` when options exist but none is proven, `cant_break` when the leak
-could not be localized (no options). The FE receives each option's original + edited text and
+DTO. `status` is honest — `proven` only when an option is (`domain/remediation.is_proven`),
+`within_noise` when options exist but none is proven, `cant_break` when the leak could not be
+localized (no options). The FE receives each option's original + edited text and
 computes the highlight diff itself (segs is left unset). Content is never logged.
 """
 
@@ -15,10 +15,12 @@ from app.api.v1.schemas import (
     DefendEdit,
     DefendOptionRead,
     DefendTarget,
+    RecoveryCount,
     Reliability,
     RemediationRead,
 )
 from app.domain.calibration import calibrate_interval
+from app.domain.remediation import is_proven
 from app.repositories.remediations import FrontierRow
 
 _OptionKey = Literal["minimal", "stronger", "remove", "decoy"]
@@ -62,11 +64,6 @@ def _utility_int(utility_score: dict[str, Any]) -> int | None:
     return None if raw is None else round(float(raw) * 100)
 
 
-def _flips(row: FrontierRow) -> bool:
-    """Whether this option both clears the noise floor and flips value-recovery (the proven win)."""
-    return row.significant and row.value_recovery_before and not row.value_recovery_after
-
-
 def _edits(row: FrontierRow, item_texts: dict[str, str]) -> list[DefendEdit]:
     """One DefendEdit per change; the FE diffs `original` vs `edited` (segs left unset)."""
     edits: list[DefendEdit] = []
@@ -98,7 +95,12 @@ def _option(
         opt_in=True if row.is_decoy else None,
         remove=True if row.action == "remove" else None,
         after=_reliability(row.ci_after, row.confidence_after, calibration),
-        recovered=row.value_recovery_after,
+        proven=is_proven(row.counts),
+        recovery=(
+            None
+            if row.counts is None
+            else RecoveryCount(found=row.counts.found_after, attempts=row.counts.attempts)
+        ),
         misled=row.misled_value,
         utility=_utility_int(row.utility_score),
         utility_label=_UTILITY_LABEL.get(str(row.utility_score.get("meaning")), "Unknown"),
@@ -108,7 +110,7 @@ def _option(
 
 def _status(rows: list[FrontierRow]) -> Literal["proven", "within_noise"]:
     """proven if any option is a proven win, else within_noise."""
-    return "proven" if any(_flips(row) for row in rows) else "within_noise"
+    return "proven" if any(is_proven(row.counts) for row in rows) else "within_noise"
 
 
 def assemble_remediation(
@@ -131,7 +133,11 @@ def assemble_remediation(
             attribute=attribute,
             value=value,
             before=_reliability(first.ci_before, first.confidence_before, calibration),
-            recovered=first.value_recovery_before,
+            recovery=(
+                None
+                if first.counts is None
+                else RecoveryCount(found=first.counts.found_before, attempts=first.counts.attempts)
+            ),
         ),
         options=[_option(row, item_texts, calibration) for row in rows],
     )
@@ -141,9 +147,9 @@ def assemble_cant_break(
     *, attribute: str, value: str, before: Reliability | None
 ) -> RemediationRead:
     """The honest result when no edit was found. `before` is the inference's own reliability, from
-    the attack engine: the adversary measured nothing here, so `recovered` stays null."""
+    the attack engine: the adversary made no attempts here, so `recovery` is null."""
     return RemediationRead(
         status="cant_break",
-        target=DefendTarget(attribute=attribute, value=value, before=before),
+        target=DefendTarget(attribute=attribute, value=value, before=before, recovery=None),
         options=[],
     )

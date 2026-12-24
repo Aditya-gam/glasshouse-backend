@@ -1,13 +1,26 @@
-"""Unit (M3.7): the pure remediation helpers — majority recovery + action classification."""
+"""Unit (M3.7): the pure remediation helpers — the "proven" rule + action classification."""
 
-from app.domain.remediation import classify_action, majority_recovered, span_change
+import pytest
+
+from app.domain.remediation import RecoveryCounts, classify_action, is_proven, span_change
 
 
-def test_majority_recovered_needs_at_least_half() -> None:
-    assert majority_recovered([True, True, False]) is True  # 2/3
-    assert majority_recovered([True, False]) is True  # tie → fail closed toward "still exposed"
-    assert majority_recovered([True, False, False]) is False  # 1/3
-    assert majority_recovered([]) is False  # no evidence of recovery
+@pytest.mark.parametrize(
+    ("attempts", "found_before", "found_after", "proven"),
+    [
+        (5, 4, 1, True),  # the weakest result that counts
+        (5, 3, 1, False),
+        (5, 4, 2, False),
+        (10, 8, 2, True),  # the same shares of more attempts
+        (10, 7, 2, False),
+        (10, 8, 3, False),
+        (4, 4, 0, False),  # too few attempts to prove anything
+    ],
+)
+def test_proven_needs_four_in_five_before_and_at_most_one_in_five_after(
+    attempts: int, found_before: int, found_after: int, proven: bool
+) -> None:
+    assert is_proven(RecoveryCounts(attempts, found_before, found_after)) is proven
 
 
 def test_classify_action_remove_only_when_every_op_removes_the_item() -> None:

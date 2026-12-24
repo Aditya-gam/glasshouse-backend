@@ -27,16 +27,16 @@ from app.domain.output_schema import (
     GeoHierValue,
     RawAttributeGuess,
 )
+from app.domain.remediation import RecoveryCounts
 from app.gateway.client import AnonymizerEdit, DecoyEdit, UtilityVerdict
 from app.gateway.prompts import ADVERSARY_VERSION
-from app.repositories.calibration import upsert_calibration_bucket
 from app.repositories.inferences import insert_inference_v2
 from app.repositories.profiles import get_or_create_self_profile
 from app.repositories.remediations import insert_remediation
 from app.repositories.runs import insert_run_v2
 from app.services.consent import ConsentRequiredError
 from app.services.inference import persist_attribute_guess
-from app.services.remediation import execute_remediation_run, resolve_floor_margin
+from app.services.remediation import execute_remediation_run
 
 _MASTER_KEY = "test-master-key-not-a-real-secret"
 _EDIT = "I live near a nearby city"  # the suggested rewrite (T2, encrypted at rest)
@@ -232,9 +232,7 @@ async def _seed_remediation(app_engine: AsyncEngine, user_id: uuid.UUID) -> uuid
             confidence_after=0.21,
             ci_before={"point": 0.86, "lo": 0.80, "hi": 0.90},
             ci_after={"point": 0.21, "lo": 0.15, "hi": 0.28},
-            significant=True,
-            value_recovery_before=True,
-            value_recovery_after=False,
+            counts=RecoveryCounts(attempts=5, found_before=5, found_after=0),
             utility_score={"utility_score": 0.75, "meaning": "mostly", "passes_floor": True},
             is_decoy=False,
             evaluator_engine_version=ADVERSARY_VERSION,
@@ -253,7 +251,7 @@ async def test_remediation_round_trips_the_encrypted_edit(
             await conn.execute(
                 text(
                     "SELECT decrypt_field(app_user_id(), edited_text_ct, :mk)::text, action, "
-                    "  significant, value_recovery_before, value_recovery_after, "
+                    "  attempts, found_before, found_after, "
                     "  confidence_before, confidence_after, span_changes, option_key "
                     "FROM remediations WHERE id = :id"
                 ),
@@ -262,9 +260,9 @@ async def test_remediation_round_trips_the_encrypted_edit(
         ).one()
 
     assert row[0] == _EDIT  # the suggested edit decrypts with the owner's DEK (crypto round-trip)
-    assert row[1] == "rewrite" and row[2] is True  # proven, significant
-    assert row[3] is True and row[4] is False  # the value-recovery flip persisted
-    assert float(row[5]) == 0.86 and float(row[6]) == 0.21  # calibrated before/after
+    assert row[1] == "rewrite"
+    assert (row[2], row[3], row[4]) == (5, 5, 0)  # attempts, found before, found after
+    assert float(row[5]) == 0.86 and float(row[6]) == 0.21  # the raw before/after
     assert row[7] == [{"item_id": "a", "op": "generalize", "replacement": _EDIT}]  # span_changes
     assert row[8] == "minimal"  # the frontier position persisted
 
@@ -349,31 +347,3 @@ async def test_abstained_target_succeeds_with_no_row(
 
     assert await _run_status(app_engine, user_id, run_id) == "succeeded"
     assert await _remediation_count(app_engine, user_id, run_id) == 0  # nothing to remediate
-
-
-async def test_resolve_floor_margin_prefers_calibrated_noise_std(
-    owner_engine: AsyncEngine, app_engine: AsyncEngine
-) -> None:
-    # the noise floor is the ADVERSARY engine's run-to-run std; absent → the provisional margin.
-    user_id = await _seed_user(owner_engine)
-    async with owner_engine.begin() as conn:
-        await upsert_calibration_bucket(
-            conn,
-            engine_version=ADVERSARY_VERSION,
-            attribute_code="location",
-            modality="text",
-            signal="self_consistency",
-            n=5,
-            confidence_bucket=0.8,
-            empirical_accuracy=0.7,
-            ece=0.05,
-            noise_std=0.04,
-        )
-
-    async with app_engine.connect() as conn, conn.begin():
-        await set_rls_context(conn, user_id)
-        calibrated = await resolve_floor_margin(conn, "location")
-        provisional = await resolve_floor_margin(conn, "occupation")  # no bucket → provisional
-
-    assert calibrated == pytest.approx(0.04)  # the calibrated adversary noise std
-    assert provisional == pytest.approx(0.10)  # the provisional fallback margin

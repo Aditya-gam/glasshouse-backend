@@ -216,18 +216,24 @@ class DefendEdit(ApiModel):
     note: str | None = None
 
 
+class RecoveryCount(ApiModel):
+    """How often the held-out adversary found the real value: in `found` of `attempts` attempts."""
+
+    found: int
+    attempts: int
+
+
 class DefendTarget(ApiModel):
     """What the remediation defends. `before` is null when no calibrated reliability exists."""
 
     attribute: str
     value: str
     before: Reliability | None
-    # could the held-out adversary find the value before any edit? null when it was never measured
-    recovered: bool | None = None
+    recovery: RecoveryCount | None  # before any edit; null when attempts were not counted
 
 
 class DefendOptionRead(ApiModel):
-    """One frontier option. `recovered` says if the held-out adversary can still find the value;
+    """One frontier option. `proven` follows from the attempts before the edit and after it;
     `after` is null when no calibrated reliability exists."""
 
     key: Literal["minimal", "stronger", "remove", "decoy"]
@@ -238,7 +244,8 @@ class DefendOptionRead(ApiModel):
     opt_in: bool | None = None
     remove: bool | None = None
     after: Reliability | None
-    recovered: bool
+    proven: bool
+    recovery: RecoveryCount | None  # after this edit; null when attempts were not counted
     misled: str | None = None  # decoy: the wrong value the adversary now guesses
     utility: int | None
     utility_label: str
@@ -246,7 +253,8 @@ class DefendOptionRead(ApiModel):
 
 
 class RemediationRead(ApiModel):
-    """A proven, advise-only remediation; `within_noise`/`cant_break` are honest non-success."""
+    """An advise-only remediation. `proven`: at least one option is. `within_noise`: the attempts
+    show no clear change, or were not counted. `cant_break`: no edit was found."""
 
     status: Literal["proven", "within_noise", "cant_break"]
     target: DefendTarget

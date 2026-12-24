@@ -669,7 +669,7 @@
         "type": "object"
       },
       "DefendOptionRead": {
-        "description": "One frontier option. `recovered` says if the held-out adversary can still find the value;\n`after` is null when no calibrated reliability exists.",
+        "description": "One frontier option. `proven` follows from the attempts before the edit and after it;\n`after` is null when no calibrated reliability exists.",
         "properties": {
           "after": {
             "anyOf": [
@@ -728,6 +728,10 @@
             ],
             "title": "Opt In"
           },
+          "proven": {
+            "title": "Proven",
+            "type": "boolean"
+          },
           "recommended": {
             "anyOf": [
               {
@@ -739,9 +743,15 @@
             ],
             "title": "Recommended"
           },
-          "recovered": {
-            "title": "Recovered",
-            "type": "boolean"
+          "recovery": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RecoveryCount"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "remove": {
             "anyOf": [
@@ -780,7 +790,8 @@
           "desc",
           "truthful",
           "after",
-          "recovered",
+          "proven",
+          "recovery",
           "utility",
           "utility_label",
           "edits"
@@ -805,16 +816,15 @@
               }
             ]
           },
-          "recovered": {
+          "recovery": {
             "anyOf": [
               {
-                "type": "boolean"
+                "$ref": "#/components/schemas/RecoveryCount"
               },
               {
                 "type": "null"
               }
-            ],
-            "title": "Recovered"
+            ]
           },
           "value": {
             "title": "Value",
@@ -824,7 +834,8 @@
         "required": [
           "attribute",
           "value",
-          "before"
+          "before",
+          "recovery"
         ],
         "title": "DefendTarget",
         "type": "object"
@@ -1248,6 +1259,25 @@
         "title": "Problem",
         "type": "object"
       },
+      "RecoveryCount": {
+        "description": "How often the held-out adversary found the real value: in `found` of `attempts` attempts.",
+        "properties": {
+          "attempts": {
+            "title": "Attempts",
+            "type": "integer"
+          },
+          "found": {
+            "title": "Found",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "found",
+          "attempts"
+        ],
+        "title": "RecoveryCount",
+        "type": "object"
+      },
       "Reliability": {
         "description": "Calibrated reliability \u2014 point estimate + interval, 0..1 (the UI renders %).",
         "properties": {
@@ -1296,7 +1326,7 @@
         "type": "object"
       },
       "RemediationRead": {
-        "description": "A proven, advise-only remediation; `within_noise`/`cant_break` are honest non-success.",
+        "description": "An advise-only remediation. `proven`: at least one option is. `within_noise`: the attempts\nshow no clear change, or were not counted. `cant_break`: no edit was found.",
         "properties": {
           "options": {
             "items": {

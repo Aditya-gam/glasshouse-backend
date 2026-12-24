@@ -28,6 +28,7 @@ from app.core.config import get_database_settings
 from app.db.crypto import provision_user_dek
 from app.db.rls import set_rls_context
 from app.domain.output_schema import GeoHierValue
+from app.domain.remediation import RecoveryCounts
 from app.main import app
 from app.repositories import inferences as inferences_repo
 from app.repositories import items as items_repo
@@ -35,6 +36,7 @@ from app.repositories.import_sources import create_import_source
 from app.repositories.profiles import get_or_create_self_profile
 from app.repositories.remediations import insert_remediation
 from app.repositories.runs import insert_run_v2
+from app.services import export as export_service
 from app.storage.base import ObjectNotFound
 from app.storage.s3 import S3ObjectStore
 from app.workers import export as export_worker
@@ -195,9 +197,7 @@ async def _seed_finding(
             confidence_after=_RAW_CONFIDENCE,
             ci_before={"point": _RAW_CONFIDENCE, "lo": 0.1, "hi": 0.9},
             ci_after={"point": _RAW_CONFIDENCE, "lo": 0.1, "hi": 0.9},
-            significant=True,
-            value_recovery_before=True,
-            value_recovery_after=False,
+            counts=RecoveryCounts(attempts=5, found_before=5, found_after=0),
             utility_score={"utility_score": 0.9},
             is_decoy=True,
             evaluator_engine_version="adversary_v1",
@@ -443,3 +443,40 @@ async def test_expired_bundle_is_refused_then_deleted(
         )
         assert [str(row[0]) for row in left] == [live_run]
     await _download(client, user, live_run)  # the unexpired bundle is untouched
+
+
+async def test_a_post_purged_while_the_export_is_built_is_not_in_it(
+    client: AsyncClient,
+    pool: _FakePool,
+    owner_engine: AsyncEngine,
+    app_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The purge lands after the export has read the post and before its bundle is recorded."""
+    user = await _seed_user(owner_engine, app_engine, "mine")
+    await _set_art9(owner_engine, user, granted=True)  # so every copy of the text is in reach
+    read_and_render = export_service._build
+    archives: list[bytes] = []
+
+    async def purge_after_the_first_read(*args: Any) -> Any:
+        built = await read_and_render(*args)
+        archives.append(built.archive)
+        if len(archives) == 1:
+            async with owner_engine.begin() as conn:
+                await conn.execute(
+                    text("UPDATE items SET expires_at = now() WHERE owner_user_id = :u"),
+                    {"u": user},
+                )
+            await purge_worker.purge_expired({})
+        return built
+
+    monkeypatch.setattr(export_service, "_build", purge_after_the_first_read)
+
+    bundle = await _download(client, user, await _build(client, pool, user))
+
+    with zipfile.ZipFile(io.BytesIO(archives[0])) as stale:
+        assert "mine-item" in stale.read("content.json").decode()  # the race did happen
+    assert bundle.json("content.json") == []
+    for copy in ("quote", "rationale", "reasoning", "edited", "replacement"):
+        assert f"mine-ordinary-{copy}" not in bundle.everything
+    assert "mine-ordinary-value" in bundle.everything  # the finding itself is kept
