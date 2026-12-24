@@ -1,4 +1,4 @@
-"""Independent adversary (defend/independent-adversary.md, M3.1) — the held-out re-attack.
+"""Held-out adversary (defend/independent-adversary.md, M3.1) — the re-attack that proves an edit.
 
 The safeguard that makes Defend honest: a rewrite's success is proven by a **different-model**
 adversary re-attacking the content, never the rewriter's self-report (editor ≠ judge). It reuses

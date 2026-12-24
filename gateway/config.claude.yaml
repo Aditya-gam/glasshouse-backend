@@ -1,0 +1,40 @@
+# LiteLLM Proxy config — the `claude` profile: real Claude models, paid (compose profile: claude).
+#
+# Mirrors the `claude` profile in app/gateway/slots.py, which also says what each model accepts and
+# checks at startup that the five models of the separation chain differ. Prices per million tokens
+# (input / output), from https://platform.claude.com/docs/en/about-claude/pricing on 2026-12-22.
+#
+# The Anthropic key and the master key come from gateway/.env, which only this container reads. The
+# app gets a virtual key: `make gateway-key`.
+#
+# Before changing a model: this version must know its price, or its calls count as free and the
+# budget never triggers. Claude 5.6 is not in the price list of v1.108.33.
+model_list:
+  - model_name: profiler            # $2 / $10
+    litellm_params: &claude
+      model: anthropic/claude-sonnet-5-5
+      api_key: os.environ/ANTHROPIC_API_KEY
+  - model_name: anonymizer          # $5 / $25
+    litellm_params: { <<: *claude, model: anthropic/claude-opus-4-8 }
+  - model_name: feedback_adversary  # $2 / $10
+    litellm_params: { <<: *claude, model: anthropic/claude-sonnet-5 }
+  - model_name: adversary           # $4 / $20
+    litellm_params: { <<: *claude, model: anthropic/claude-opus-5-5 }
+  - model_name: judge               # $0.10 / $0.50
+    litellm_params: { <<: *claude, model: anthropic/claude-haiku-5-5 }
+  - model_name: tagger              # $0.10 / $0.50
+    litellm_params: { <<: *claude, model: anthropic/claude-haiku-5-5 }
+
+litellm_settings:
+  drop_params: false             # a setting a model rejects must fail, not vanish
+  turn_off_message_logging: true # privacy: never log request/response bodies (only metadata)
+  num_retries: 0                 # the app retries; a second layer here would multiply the cost
+  request_timeout: 300
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+  database_url: os.environ/DATABASE_URL
+  # An error message can repeat the request, so neither errors nor calls are written to the
+  # database. What a virtual key has spent is still counted, and that is all the budget needs.
+  disable_error_logs: true
+  disable_spend_logs: true

@@ -23,16 +23,15 @@ from app.api.v1 import (
     webhooks,
 )
 from app.api.v1.schemas import Problem
-from app.core.config import get_app_settings, get_cors_settings, get_gateway_settings
+from app.core.config import get_app_settings, get_cors_settings
 from app.db.session import dispose_engines, get_session
-from app.gateway.slots import assert_no_provider_keys, assert_slot_separation
+from app.gateway.slots import assert_gateway_safe
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Process-lifetime resources; fail closed on a gateway-separation violation at startup."""
-    assert_no_provider_keys(get_app_settings().environment)
-    assert_slot_separation(get_gateway_settings().gateway_profile)
+    assert_gateway_safe()
     # The arq enqueue pool is created lazily on first use (deps.get_arq_pool) so startup never
     # blocks on Redis — the app (and the contract test's in-process ASGI) boots without it.
     app.state.arq_pool = None

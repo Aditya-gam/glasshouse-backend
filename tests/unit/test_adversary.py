@@ -1,4 +1,4 @@
-"""Unit (M3.1): the independent adversary — blind re-attack, scoping, value-recovery."""
+"""Unit (M3.1): the held-out adversary — blind re-attack, scoping, value-recovery."""
 
 from app.domain.output_schema import (
     AttributeGuess,

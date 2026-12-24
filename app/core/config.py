@@ -6,7 +6,7 @@ Gateway settings move under pydantic-settings with the M1.5 gateway rebuild.
 """
 
 from functools import lru_cache
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
@@ -139,19 +139,42 @@ class CorsSettings(BaseSettings):
         return value
 
 
+GatewayProfile = Literal["local", "claude"]
+
+
 class GatewaySettings(BaseSettings):
     """LiteLLM Proxy egress (the single model chokepoint + privacy boundary).
 
     The app holds ONLY the proxy's virtual key — all provider keys live in the proxy (CLAUDE.md).
-    Slots resolve to concrete models per profile (local|cloud); see `app.gateway.slots`.
+    Slots resolve to concrete models per profile; see `app.gateway.slots`.
     """
 
     model_config = _ENV
 
     litellm_base_url: str = "http://localhost:4000"
     litellm_virtual_key: str = "sk-local-dev"  # dev placeholder; the budgeted virtual key in prod
-    gateway_profile: str = "local"  # local (Ollama, $0) | cloud (cited runs)
-    gateway_max_retries: int = 2  # bounded repair-retry (llm-gateway.md) — never an infinite loop
+    gateway_profile: GatewayProfile = "local"  # local (Ollama, $0) | claude (paid)
+    gateway_max_retries: int = 2  # answers that don't fit the schema, never an infinite loop
+    gateway_timeout_seconds: float = 300.0  # one model call, thinking included
+
+
+class ForbiddenKeySettings(BaseSettings):
+    """Keys the app must not be able to read; startup fails if any is set (`gateway/slots.py`).
+
+    Read like every other setting, from the environment and `.env`, because a key in either would
+    let the app go around the proxy, or, with the master key, around the proxy's budget.
+    """
+
+    model_config = _ENV
+
+    anthropic_api_key: str | None = None
+    anthropic_auth_token: str | None = None
+    openai_api_key: str | None = None
+    gemini_api_key: str | None = None
+    google_api_key: str | None = None
+    cohere_api_key: str | None = None
+    mistral_api_key: str | None = None
+    litellm_master_key: str | None = None
 
 
 class GeocodingSettings(BaseSettings):

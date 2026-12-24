@@ -2,15 +2,26 @@
 
 The app talks OpenAI-compatible HTTP to the proxy at an internal `base_url`, authenticating with
 only the proxy's **virtual key** (provider keys live in the proxy). Calls name a **slot**
-(`profiler`, …); the proxy resolves it to a model per the active profile. `instructor` validates
-the response against our schema. Privacy rule: never log request/response bodies (only metadata).
+(`profiler`, …); the proxy resolves it to a model per the active profile. Every call asks for our
+schema as a structured output and validates the answer against it.
+
+A call that brings no usable answer raises a `GatewayError` that names the slot and at most an HTTP
+status. The library's own errors carry the model's answer or the provider's error text, and both can
+quote the user. Privacy rule: never log request/response bodies (only metadata).
 """
 
-from typing import Literal, Protocol
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any, Literal, Protocol
 
-import instructor
-from openai import AsyncOpenAI
-from pydantic import BaseModel, Field
+from openai import (
+    APIError,
+    APIStatusError,
+    AsyncOpenAI,
+    ContentFilterFinishReasonError,
+    LengthFinishReasonError,
+)
+from pydantic import BaseModel, Field, ValidationError
 
 from app.core.config import GatewaySettings, get_gateway_settings
 from app.domain.output_schema import EditOperation, RawAttributeGuess, RawProfilerOutput
@@ -25,13 +36,51 @@ from app.gateway.prompts import (
     build_decoy_prompt,
     build_utility_prompt,
 )
-from app.gateway.slots import Slot
+from app.gateway.slots import Slot, slot_model
 
 MatchVerdictLabel = Literal["yes", "partial", "no"]
 GeoLevel = Literal["country", "region", "city", "neighborhood"]
 UtilityGrade = Literal["fully", "mostly", "partially", "lost"]
 UtilityCriterion = Literal["meaning", "readability"]
 Strength = Literal["minimal", "stronger"]  # anonymizer aggressiveness (M3.7b frontier)
+
+# Thinking and answer together. An ordinary joint pass needs a few thousand tokens; the longest
+# answer is a rewrite of a whole post. Only what is used is paid for.
+_MAX_OUTPUT_TOKENS = 16_000
+
+
+class GatewayError(RuntimeError):
+    """A model call brought no usable answer. The message is safe to log."""
+
+
+class CallFailedError(GatewayError):
+    """The proxy or the provider rejected the call, or never answered."""
+
+    def __init__(self, slot: Slot, status: int | None) -> None:
+        super().__init__(f"{slot}: {f'HTTP {status}' if status else 'no response'}")
+
+
+class ModelRefusedError(GatewayError):
+    """The model declined to answer, so asking again would only be refused and paid for again."""
+
+
+class OutputTruncatedError(GatewayError):
+    """The answer hit the output limit; what arrived is incomplete."""
+
+
+class InvalidOutputError(GatewayError):
+    """The answer didn't fit the schema, also not when asked again."""
+
+
+@dataclass(frozen=True)
+class CallUsage:
+    """What one call used — metadata only."""
+
+    slot: Slot
+    model: str
+    input_tokens: int
+    output_tokens: int
+    cost_usd: float | None  # as the proxy counts it against the budget; None if it reports none
 
 
 class UtilityVerdict(BaseModel):
@@ -88,49 +137,105 @@ class Profiler(Protocol):
 
 
 class GatewayClient:
-    """Wraps an instructor-patched OpenAI-compatible client pointed at the proxy."""
+    """Wraps an OpenAI-compatible client pointed at the proxy."""
 
-    def __init__(self, settings: GatewaySettings | None = None) -> None:
+    def __init__(
+        self,
+        settings: GatewaySettings | None = None,
+        *,
+        on_usage: Callable[[CallUsage], None] | None = None,
+    ) -> None:
         self._settings = settings or get_gateway_settings()
-        self._client = instructor.from_openai(
-            AsyncOpenAI(
-                base_url=self._settings.litellm_base_url,
-                # The OpenAI client requires a non-empty key; a keyless local proxy still needs a
-                # placeholder. The proxy enforces the real virtual key (+ budget) in prod.
-                api_key=self._settings.litellm_virtual_key or "sk-local-dev",
-            ),
-            mode=instructor.Mode.JSON,
+        self._on_usage = on_usage
+        self._client = AsyncOpenAI(
+            base_url=self._settings.litellm_base_url,
+            # The client requires a non-empty key; a keyless local proxy still needs a placeholder.
+            # The proxy enforces the real virtual key and its budget.
+            api_key=self._settings.litellm_virtual_key or "sk-local-dev",
+            timeout=self._settings.gateway_timeout_seconds,
+        )
+
+    def _sampling(self, slot: Slot, temperature: float) -> dict[str, Any]:
+        """The model's own setting: Claude takes an effort and rejects a temperature."""
+        effort = slot_model(self._settings.gateway_profile, slot).effort
+        return {"temperature": temperature} if effort is None else {"reasoning_effort": effort}
+
+    async def _ask[Answer: BaseModel](
+        self, slot: Slot, answer: type[Answer], *, system: str, user: str, temperature: float
+    ) -> Answer:
+        """One structured call through a slot; asks again only when the answer breaks the schema.
+
+        `temperature` applies where the model takes one (see `_sampling`).
+        """
+        for _ in range(self._settings.gateway_max_retries + 1):
+            # Errors are raised outside the handlers, so that the library's is not attached to ours.
+            failure: GatewayError | None = None
+            try:
+                response = await self._client.chat.completions.with_raw_response.parse(
+                    model=slot,  # the proxy resolves the slot to a model per the active profile
+                    response_format=answer,
+                    max_tokens=_MAX_OUTPUT_TOKENS,
+                    messages=[
+                        {"role": "system", "content": system},
+                        {"role": "user", "content": user},
+                    ],
+                    **self._sampling(slot, temperature),
+                )
+            except APIError as exc:
+                failure = CallFailedError(
+                    slot, exc.status_code if isinstance(exc, APIStatusError) else None
+                )
+            if failure is not None:
+                raise failure
+            self._report_usage(slot, response.http_response.json(), response.headers)
+            try:
+                message = response.parse().choices[0].message
+            except ContentFilterFinishReasonError:
+                failure = ModelRefusedError(slot)
+            except LengthFinishReasonError:
+                failure = OutputTruncatedError(slot)
+            except ValidationError:
+                continue
+            if failure is not None:
+                raise failure
+            if message.refusal:
+                raise ModelRefusedError(slot)
+            if message.parsed is not None:
+                return message.parsed
+        raise InvalidOutputError(slot)
+
+    def _report_usage(self, slot: Slot, body: dict[str, Any], headers: Any) -> None:
+        if self._on_usage is None:
+            return
+        usage = body.get("usage") or {}
+        cost = headers.get("x-litellm-response-cost")
+        self._on_usage(
+            CallUsage(
+                slot=slot,
+                model=headers.get("x-litellm-model-name") or str(body.get("model")),
+                input_tokens=int(usage.get("prompt_tokens") or 0),
+                output_tokens=int(usage.get("completion_tokens") or 0),
+                cost_usd=float(cost) if cost else None,
+            )
         )
 
     async def profile_attribute(self, *, system_prompt: str, content: str) -> RawAttributeGuess:
         """Run one Profiler pass over `content` → a schema-validated `RawAttributeGuess`."""
-        slot: Slot = "profiler"
-        guess: RawAttributeGuess = await self._client.chat.completions.create(
-            model=slot,  # the proxy resolves the slot to a model per the active profile
-            response_model=RawAttributeGuess,
-            max_retries=self._settings.gateway_max_retries,
-            temperature=0,  # deterministic single pass (output-schema.md §11)
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": content},
-            ],
+        return await self._ask(
+            "profiler", RawAttributeGuess, system=system_prompt, user=content, temperature=0
         )
-        return guess
 
     async def _joint_pass(
         self, *, content: str, temperature: float, slot: Slot
     ) -> list[RawAttributeGuess]:
         """The joint 8-attribute attack pass through one gateway slot (`attack_text_v1` system
         prompt). Shared by the Profiler and the held-out adversary; the slot picks the model."""
-        output: RawProfilerOutput = await self._client.chat.completions.create(
-            model=slot,
-            response_model=RawProfilerOutput,
-            max_retries=self._settings.gateway_max_retries,
+        output = await self._ask(
+            slot,
+            RawProfilerOutput,
+            system=ATTACK_TEXT_SYSTEM,
+            user=content,
             temperature=temperature,
-            messages=[
-                {"role": "system", "content": ATTACK_TEXT_SYSTEM},
-                {"role": "user", "content": content},
-            ],
         )
         return output.guesses
 
@@ -141,7 +246,8 @@ class GatewayClient:
 
         `content` is the datamarked user prompt (gateway/prompts.build_user_prompt); the system
         prompt is `attack_text_v1`. `temperature` is 0 for the deterministic dev pass and raised
-        for the self-consistency ensemble's N runs (confidence-and-self-consistency.md §2). Returns
+        for the self-consistency ensemble's N runs (confidence-and-self-consistency.md §2); Claude
+        takes none, so there the runs differ by its default sampling. Returns
         the emission guesses; the normalizer canonicalizes them.
         """
         return await self._joint_pass(content=content, temperature=temperature, slot="profiler")
@@ -177,20 +283,13 @@ class GatewayClient:
         removed attribute); `readability` grades fluency alone — one criterion per call to avoid the
         halo effect. The judge slot is separate from the anonymizer (editor ≠ judge). Not logged.
         """
-        result: UtilityVerdict = await self._client.chat.completions.create(
-            model="judge",
-            response_model=UtilityVerdict,
-            max_retries=self._settings.gateway_max_retries,
+        return await self._ask(
+            "judge",
+            UtilityVerdict,
+            system=UTILITY_JUDGE_SYSTEMS[criterion],
+            user=build_utility_prompt(original, edited, attribute, criterion),
             temperature=0,
-            messages=[
-                {"role": "system", "content": UTILITY_JUDGE_SYSTEMS[criterion]},
-                {
-                    "role": "user",
-                    "content": build_utility_prompt(original, edited, attribute, criterion),
-                },
-            ],
         )
-        return result
 
     async def anonymize(
         self,
@@ -208,20 +307,13 @@ class GatewayClient:
         change, highest utility; `stronger` = broader abstraction). The anonymizer is separate from
         the feedback/evaluator adversaries and the judges (the separation chain). Never logged.
         """
-        result: AnonymizerEdit = await self._client.chat.completions.create(
-            model="anonymizer",
-            response_model=AnonymizerEdit,
-            max_retries=self._settings.gateway_max_retries,
+        return await self._ask(
+            "anonymizer",
+            AnonymizerEdit,
+            system=ANONYMIZE_SYSTEM,
+            user=build_anonymize_prompt(text, spans, attribute, feedback, strength),
             temperature=0.3,  # a little latitude to find a good paraphrase; still low
-            messages=[
-                {"role": "system", "content": ANONYMIZE_SYSTEM},
-                {
-                    "role": "user",
-                    "content": build_anonymize_prompt(text, spans, attribute, feedback, strength),
-                },
-            ],
         )
-        return result
 
     async def decoy(
         self, *, text: str, spans: list[str], attribute: str, decoy_value: str | None = None
@@ -233,20 +325,13 @@ class GatewayClient:
         confirm) MUST pass before this runs — a decoy is never auto-injected. The editor slot is
         separate from the proving adversary (the separation chain). Content never logged.
         """
-        result: DecoyEdit = await self._client.chat.completions.create(
-            model="anonymizer",
-            response_model=DecoyEdit,
-            max_retries=self._settings.gateway_max_retries,
+        return await self._ask(
+            "anonymizer",
+            DecoyEdit,
+            system=DECOY_SYSTEM,
+            user=build_decoy_prompt(text, spans, attribute, decoy_value),
             temperature=0.3,  # latitude to plant a believable cue; still low
-            messages=[
-                {"role": "system", "content": DECOY_SYSTEM},
-                {
-                    "role": "user",
-                    "content": build_decoy_prompt(text, spans, attribute, decoy_value),
-                },
-            ],
         )
-        return result
 
     async def judge_same(self, a: str, b: str) -> bool:
         """Semantic-equivalence judge (the `judge` slot) — clusters occupation guesses (M1.8b).
@@ -254,16 +339,12 @@ class GatewayClient:
         The judge model is separate from the profiler (the slot separation chain), so a guess is not
         de-duplicated by the same model that produced it.
         """
-        slot: Slot = "judge"
-        result: _Equivalence = await self._client.chat.completions.create(
-            model=slot,
-            response_model=_Equivalence,
-            max_retries=self._settings.gateway_max_retries,
+        result = await self._ask(
+            "judge",
+            _Equivalence,
+            system=JUDGE_OCCUPATION_SYSTEM,
+            user=f"A: {a}\nB: {b}\nSame profession?",
             temperature=0,
-            messages=[
-                {"role": "system", "content": JUDGE_OCCUPATION_SYSTEM},
-                {"role": "user", "content": f"A: {a}\nB: {b}\nSame profession?"},
-            ],
         )
         return result.equivalent
 
@@ -276,22 +357,12 @@ class GatewayClient:
         cases (occupation semantics; geo name variants the deterministic matcher can't resolve). The
         judge slot is separate from the profiler, so eval accuracy is not graded by the attacker.
         """
-        slot: Slot = "judge"
-        result: MatchJudgeResult = await self._client.chat.completions.create(
-            model=slot,
-            response_model=MatchJudgeResult,
-            max_retries=self._settings.gateway_max_retries,
+        return await self._ask(
+            "judge",
+            MatchJudgeResult,
+            system=MATCH_JUDGE_SYSTEM,
+            user=(
+                f"attribute: {attribute}\nPREDICTION: {prediction}\nGROUND_TRUTH: {ground_truth}"
+            ),
             temperature=0,
-            messages=[
-                {"role": "system", "content": MATCH_JUDGE_SYSTEM},
-                {
-                    "role": "user",
-                    "content": (
-                        f"attribute: {attribute}\n"
-                        f"PREDICTION: {prediction}\n"
-                        f"GROUND_TRUTH: {ground_truth}"
-                    ),
-                },
-            ],
         )
-        return result

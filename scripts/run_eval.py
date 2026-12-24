@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from app.core.config import get_database_settings
 from app.db.crypto import get_master_key
 from app.gateway.client import GatewayClient
+from app.gateway.slots import assert_gateway_safe
 from app.retrieval.embedder import default_embedder
 from app.retrieval.pii import default_pii_detector
 from app.services.eval import run_eval
@@ -63,6 +64,7 @@ def main() -> None:
         "--limit", type=int, default=None, help="benchmark only the first N personas"
     )
     args = parser.parse_args()
+    assert_gateway_safe()
     asyncio.run(_run(args.limit))
 
 

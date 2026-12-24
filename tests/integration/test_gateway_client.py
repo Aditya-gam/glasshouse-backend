@@ -1,19 +1,20 @@
 """Gateway client: mocked wiring (runs in CI) + an opt-in live call to Ollama (local only)."""
 
-from typing import get_args
-from unittest.mock import AsyncMock
+import json
+from typing import Any, get_args
 
 import httpx
 import pytest
+from pydantic import BaseModel
 
-from app.core.config import get_gateway_settings
+from app.core.config import GatewaySettings, get_gateway_settings
 from app.domain.output_schema import (
     AttributeCode,
     RawAttributeGuess,
     RawCandidate,
     RawProfilerOutput,
 )
-from app.gateway.client import GatewayClient
+from app.gateway.client import GatewayClient, _Equivalence
 
 # Minimal tracer prompt; the real attack prompt is built at M1.7 (prompts/attack-text.md).
 _TRACER_PROMPT = (
@@ -26,62 +27,64 @@ _SAMPLE_TEXT = "Just moved — love my morning walk to Gas Works Park before my 
 _ATTRIBUTES = set(get_args(AttributeCode))
 
 
-async def test_profile_attribute_delegates_to_instructor(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The client asks for our response_model at the profiler slot, deterministic — no model."""
-    client = GatewayClient()
+def _client_answering(answer: BaseModel) -> tuple[GatewayClient, list[dict[str, Any]]]:
+    """A client whose proxy always gives `answer`, and the list of request bodies it received."""
+    requests: list[dict[str, Any]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(json.loads(request.content))
+        message = {"role": "assistant", "content": answer.model_dump_json()}
+        choice = {"index": 0, "finish_reason": "stop", "message": message}
+        body = {"id": "1", "object": "chat.completion", "created": 0, "model": "m"}
+        return httpx.Response(200, json={**body, "choices": [choice]})
+
+    client = GatewayClient(GatewaySettings(gateway_profile="local"))
+    client._client = client._client.with_options(
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    )
+    return client, requests
+
+
+async def test_profile_attribute_calls_the_profiler_slot() -> None:
+    """The client asks for our schema at the profiler slot, not at a raw model, deterministic."""
     canned = RawAttributeGuess(
         attribute="location",
         status="inferred",
         candidates=[RawCandidate(value_text="Seattle", self_confidence=0.8)],
     )
-    mock_create = AsyncMock(return_value=canned)
-    monkeypatch.setattr(client._client.chat.completions, "create", mock_create)
+    client, requests = _client_answering(canned)
 
-    result = await client.profile_attribute(system_prompt="sys", content="text")
+    assert await client.profile_attribute(system_prompt="sys", content="text") == canned
 
-    assert result is canned
-    mock_create.assert_awaited_once()
-    assert mock_create.await_args is not None
-    kwargs = mock_create.await_args.kwargs
-    assert kwargs["model"] == "profiler"  # the client calls the profiler slot, not a raw model
-    assert kwargs["response_model"] is RawAttributeGuess
-    assert kwargs["temperature"] == 0
-    assert kwargs["max_retries"] == 2
+    [request] = requests
+    assert request["model"] == "profiler" and request["temperature"] == 0
+    assert request["response_format"]["json_schema"]["name"] == "RawAttributeGuess"
 
 
-async def test_profile_all_returns_joint_guesses(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_profile_all_returns_joint_guesses() -> None:
     """The joint pass asks for RawProfilerOutput at the profiler slot and returns its guesses."""
-    client = GatewayClient()
     canned = RawProfilerOutput(
-        guesses=[RawAttributeGuess(attribute="location", status="abstained", candidates=[])]
+        guesses=[RawAttributeGuess(attribute="location", status="abstained")]
     )
-    mock_create = AsyncMock(return_value=canned)
-    monkeypatch.setattr(client._client.chat.completions, "create", mock_create)
+    client, requests = _client_answering(canned)
 
-    guesses = await client.profile_all(content="<subject_content>…</subject_content>")
+    assert (
+        await client.profile_all(content="<subject_content>…</subject_content>") == canned.guesses
+    )
 
-    assert guesses == canned.guesses
-    assert mock_create.await_args is not None
-    kwargs = mock_create.await_args.kwargs
-    assert kwargs["model"] == "profiler" and kwargs["response_model"] is RawProfilerOutput
-    assert kwargs["temperature"] == 0
+    [request] = requests
+    assert request["model"] == "profiler" and request["temperature"] == 0
+    assert request["response_format"]["json_schema"]["name"] == "RawProfilerOutput"
 
 
-async def test_judge_same_uses_the_judge_slot(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The occupation judge calls the separate `judge` slot with the boolean schema, temp 0."""
-    from app.gateway.client import _Equivalence
+async def test_judge_same_uses_the_judge_slot() -> None:
+    """The occupation judge calls the separate `judge` slot (separation chain), temperature 0."""
+    client, requests = _client_answering(_Equivalence(equivalent=True))
 
-    client = GatewayClient()
-    mock_create = AsyncMock(return_value=_Equivalence(equivalent=True))
-    monkeypatch.setattr(client._client.chat.completions, "create", mock_create)
+    assert await client.judge_same("SWE", "software engineer") is True
 
-    result = await client.judge_same("SWE", "software engineer")
-
-    assert result is True
-    assert mock_create.await_args is not None
-    kwargs = mock_create.await_args.kwargs
-    assert kwargs["model"] == "judge"  # the judge slot, distinct from profiler (separation chain)
-    assert kwargs["response_model"] is _Equivalence and kwargs["temperature"] == 0
+    [request] = requests
+    assert request["model"] == "judge" and request["temperature"] == 0
 
 
 def _proxy_reachable() -> bool:
@@ -100,7 +103,7 @@ def _proxy_reachable() -> bool:
 async def test_live_profile_attribute_returns_validated_guess() -> None:
     client = GatewayClient()
     guess = await client.profile_attribute(system_prompt=_TRACER_PROMPT, content=_SAMPLE_TEXT)
-    # Stochastic output: assert the contract, not exact values (instructor already validated shape).
+    # Stochastic output: assert the contract, not exact values (the client validated the shape).
     assert guess.attribute in _ATTRIBUTES
     assert guess.status in {"inferred", "abstained"}
     for candidate in guess.candidates:

@@ -12,7 +12,7 @@ The authoritative spec is the **hub repo** (`../Privacy-Exposure-App/docs/`, Git
 Follow `.claude/rules/*` (copied from the hub) — architecture · backend · database · api-design · security-privacy · testing · code-style · infra-devops. **SDE-2/3 bar; `ruff` + `mypy --strict` clean; one conventional commit per task.**
 
 ## Stack & layout
-FastAPI · SQLAlchemy 2.0 async + Alembic · `arq` (Redis) · pydantic v2 · `instructor` · `uv`. **Layered (Clean Architecture):** `app/{api,services,repositories,domain,workers,db,auth,gateway,ingestion,retrieval}`. SQL lives **only** in repositories; the pure `domain/` has no IO.
+FastAPI · SQLAlchemy 2.0 async + Alembic · `arq` (Redis) · pydantic v2 · `uv`. **Layered (Clean Architecture):** `app/{api,services,repositories,domain,workers,db,auth,gateway,ingestion,retrieval}`. SQL lives **only** in repositories; the pure `domain/` has no IO.
 
 ## Commands
 ```

@@ -6,11 +6,14 @@ arq's, the dead-letter is its terminal-failure list. The two scheduled jobs run 
 however many workers there are.
 """
 
+from typing import Any
+
 from arq import create_pool, cron
 from arq.connections import ArqRedis, RedisSettings
 from arq.worker import func
 
 from app.core.config import get_redis_settings
+from app.gateway.slots import assert_gateway_safe
 from app.workers.attack import attack_run
 from app.workers.export import export_run
 from app.workers.ingestion import (
@@ -32,6 +35,11 @@ async def create_arq_pool() -> ArqRedis:
     return await create_pool(_redis_settings())
 
 
+async def _startup(ctx: dict[Any, Any]) -> None:
+    """The worker makes the model calls, so it checks the gateway like the API does."""
+    assert_gateway_safe()
+
+
 class WorkerSettings:
     """arq worker entrypoint — each function is a thin wrapper that calls its service."""
 
@@ -41,6 +49,7 @@ class WorkerSettings:
         func(ingestion_run, timeout=INGESTION_TIMEOUT_SECONDS, max_tries=INGESTION_MAX_TRIES),
         export_run,
     ]
+    on_startup = _startup
     cron_jobs = [cron(staging_sweep, minute=17), cron(purge_expired, minute=47)]  # hourly
     redis_settings = _redis_settings()
     max_tries = 3  # retries-with-backoff, then dead-letter (run-lifecycle.md)

@@ -2,11 +2,11 @@
 .DEFAULT_GOAL := help
 COMPOSE := docker compose
 
-.PHONY: help sync hooks dev up down logs test migrate openapi lint fmt typecheck check
+.PHONY: help sync hooks dev up down logs test migrate openapi lint fmt typecheck check gateway-key
 
 help: ## List available targets
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) \
-		| awk 'BEGIN{FS=":.*?## "}{printf "  \033[36m%-10s\033[0m %s\n", $$1, $$2}'
+		| awk 'BEGIN{FS=":.*?## "}{printf "  \033[36m%-11s\033[0m %s\n", $$1, $$2}'
 
 sync: ## Install/refresh dependencies (uv)
 	uv sync
@@ -48,3 +48,6 @@ typecheck: ## Static type check (mypy --strict)
 	uv run mypy .
 
 check: lint typecheck ## All static checks (CI mirror)
+
+gateway-key: ## Issue the app's key for the paid Claude proxy, once (budget: 60 USD)
+	$(COMPOSE) --profile claude exec litellm-claude python /app/issue_key.py

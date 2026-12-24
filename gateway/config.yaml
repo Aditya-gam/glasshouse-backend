@@ -1,11 +1,11 @@
-# LiteLLM Proxy config — local dev profile (compose profile: gateway).
+# LiteLLM Proxy config — the `local` profile: Ollama, $0 (compose profile: gateway).
 #
 # The single model egress: the app calls slots by name with only the proxy's virtual key; the
 # proxy resolves each slot to a model and holds all provider keys. This file mirrors the local
 # profile in app/gateway/slots.py (the separation chain is asserted app-side at startup).
 # Spec: ../Privacy-Exposure-App/docs/04-ai-engine/llm-gateway.md
 #
-# The cloud profile (frontier/mid models + budget-capped virtual keys) is injected at deploy.
+# The paid profile is config.claude.yaml. Both mirror app/gateway/slots.py.
 model_list:
   - model_name: profiler            # capable text inference (the only slot used before M3)
     litellm_params: { model: ollama/qwen2.5, api_base: http://ollama:11434 }
@@ -25,5 +25,5 @@ model_list:
     litellm_params: { model: ollama/qwen2.5, api_base: http://ollama:11434 }
 
 litellm_settings:
-  drop_params: true
+  drop_params: false             # a setting a model rejects must fail, not vanish
   turn_off_message_logging: true  # privacy: never log request/response bodies (only metadata)
