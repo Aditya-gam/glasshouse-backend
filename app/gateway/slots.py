@@ -64,11 +64,13 @@ _SLOT_MODELS: dict[GatewayProfile, dict[Slot, SlotModel]] = {
     },
     # Claude only. None of these is a "Covered Model", for which Anthropic keeps prompts and outputs
     # for 30 days (Opus 5.6 and Fable 5.2 are). No `vlm` or `inpaint` until M4.
+    # The adversary makes most of the calls, so it is a Sonnet, but no weaker than the profiler. The
+    # feedback adversary makes a few per edit, so edits can be refined against the stronger Opus.
     "claude": {
-        "profiler": SlotModel("claude-sonnet-5-5", "medium"),
+        "profiler": SlotModel("claude-sonnet-5", "medium"),
         "anonymizer": SlotModel("claude-opus-4-8", "medium"),
-        "feedback_adversary": SlotModel("claude-sonnet-5", "medium"),
-        "adversary": SlotModel("claude-opus-5-5", "medium"),
+        "feedback_adversary": SlotModel("claude-opus-5-5", "medium"),
+        "adversary": SlotModel("claude-sonnet-5-5", "medium"),
         "judge": SlotModel("claude-haiku-5-5", "medium"),
         "tagger": SlotModel("claude-haiku-5-5", "low"),
     },

@@ -12,14 +12,14 @@
 model_list:
   - model_name: profiler            # $2 / $10
     litellm_params: &claude
-      model: anthropic/claude-sonnet-5-5
+      model: anthropic/claude-sonnet-5
       api_key: os.environ/ANTHROPIC_API_KEY
   - model_name: anonymizer          # $5 / $25
     litellm_params: { <<: *claude, model: anthropic/claude-opus-4-8 }
-  - model_name: feedback_adversary  # $2 / $10
-    litellm_params: { <<: *claude, model: anthropic/claude-sonnet-5 }
-  - model_name: adversary           # $4 / $20
+  - model_name: feedback_adversary  # $4 / $20
     litellm_params: { <<: *claude, model: anthropic/claude-opus-5-5 }
+  - model_name: adversary           # $2 / $10
+    litellm_params: { <<: *claude, model: anthropic/claude-sonnet-5-5 }
   - model_name: judge               # $0.10 / $0.50
     litellm_params: { <<: *claude, model: anthropic/claude-haiku-5-5 }
   - model_name: tagger              # $0.10 / $0.50
