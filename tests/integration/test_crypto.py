@@ -1,7 +1,7 @@
 """M0.8 crypto gate on the v2 *migrated* schema — round-trip, crypto-shred, data_keys lockout.
 
 The SECURITY DEFINER crypto fns + the app-role lockout were first proven in T2 against the tracer
-schema; here they run on the production 0001 migration. Plus the master-key (KMS-unwrap) seam.
+schema; here they run on the migrated schema. test_startup_keys covers the master key's format.
 """
 
 import os
@@ -17,22 +17,10 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from testcontainers.postgres import PostgresContainer
 
-import app.db.crypto as crypto_mod
 from alembic import command
-from app.core.config import CryptoSettings, get_database_settings
+from app.core.config import get_database_settings
 
 _MASTER_KEY = "test-master-key-not-real"
-
-
-def test_get_master_key_returns_configured(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(crypto_mod, "get_crypto_settings", lambda: CryptoSettings(master_key="k"))
-    assert crypto_mod.get_master_key() == "k"
-
-
-def test_get_master_key_raises_when_unset(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(crypto_mod, "get_crypto_settings", lambda: CryptoSettings(master_key=None))
-    with pytest.raises(crypto_mod.MasterKeyUnavailableError):
-        crypto_mod.get_master_key()
 
 
 @pytest.fixture(scope="module")
@@ -112,6 +100,38 @@ async def test_round_trip(
             )
         ).scalar_one()
     assert plaintext == "I live in Lisbon"
+
+
+async def test_data_from_before_0019_stays_readable(
+    owner_engine: AsyncEngine, crypto_container: tuple[PostgresContainer, uuid.UUID, uuid.UUID]
+) -> None:
+    _, user, _ = crypto_container
+    async with owner_engine.connect() as conn, conn.begin() as transaction:
+        # A DEK and a value as the functions wrote them until 0019: pgcrypto's default mode.
+        dek = (
+            await conn.execute(
+                text(
+                    "UPDATE data_keys SET wrapped_dek = "
+                    "pgp_sym_encrypt(pgp_sym_decrypt(wrapped_dek, :k), :k) "
+                    "WHERE user_id = :u RETURNING pgp_sym_decrypt(wrapped_dek, :k)"
+                ),
+                {"u": user, "k": _MASTER_KEY},
+            )
+        ).scalar_one()
+        # The fifth byte of an OpenPGP symmetric message names its key-stretching mode.
+        old, new, recovered = (
+            await conn.execute(
+                text(
+                    "WITH v AS (SELECT pgp_sym_encrypt('written before', :dek) AS old, "
+                    "                  encrypt_field(:u, 'written after', :k) AS new) "
+                    "SELECT get_byte(old, 4), get_byte(new, 4), decrypt_field(:u, old, :k) FROM v"
+                ),
+                {"u": user, "k": _MASTER_KEY, "dek": dek},
+            )
+        ).one()
+        await transaction.rollback()  # the module's other tests keep the DEK they were given
+    assert (old, new) == (3, 1)
+    assert recovered == "written before"
 
 
 async def test_crypto_shred(

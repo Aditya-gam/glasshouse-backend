@@ -15,21 +15,17 @@ import hmac
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from app.core.config import get_deleted_login_settings
+from app.core.keys import require_random_key
 from app.repositories import deleted_logins as deleted_logins_repo
 
 
-class HashKeyMissingError(RuntimeError):
-    """`DELETED_LOGIN_HASH_KEY` is not set. Fail closed: neither create nor delete a login."""
-
-    def __init__(self) -> None:
-        super().__init__("DELETED_LOGIN_HASH_KEY is not configured")
+def get_hash_key() -> str:
+    """The configured key. Raises without a valid one, so no login is created or deleted then."""
+    return require_random_key("DELETED_LOGIN_HASH_KEY", get_deleted_login_settings().hash_key)
 
 
 def _login_hmac(clerk_user_id: str) -> str:
-    key = get_deleted_login_settings().hash_key
-    if not key:
-        raise HashKeyMissingError
-    return hmac.new(key.encode(), clerk_user_id.encode(), hashlib.sha256).hexdigest()
+    return hmac.new(get_hash_key().encode(), clerk_user_id.encode(), hashlib.sha256).hexdigest()
 
 
 async def remember_deleted_login(conn: AsyncConnection, clerk_user_id: str) -> None:

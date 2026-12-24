@@ -297,7 +297,7 @@ async def _seed_user_and_item(
             await conn.execute(text("INSERT INTO users DEFAULT VALUES RETURNING id"))
         ).scalar_one()
         await provision_user_dek(conn, user_id, _MASTER_KEY)
-    records = [ParsedTextRecord(text="My morning walk in the city.", is_subject_authored=True)]
+    records = [ParsedTextRecord(text="Another walk to Gas Works Park.", is_subject_authored=True)]
     async with app_engine.connect() as conn, conn.begin():
         await set_rls_context(conn, user_id)
         await ingest_and_persist(

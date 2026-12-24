@@ -50,7 +50,6 @@ def detail_container() -> Iterator[PostgresContainer]:
         driver="psycopg",
     ) as container:
         os.environ["DATABASE_URL"] = container.get_connection_url(driver="asyncpg")
-        os.environ["MASTER_KEY"] = _MASTER_KEY
         get_database_settings.cache_clear()
         try:
             command.upgrade(Config("alembic.ini"), "head")
