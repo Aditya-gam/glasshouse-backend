@@ -13,6 +13,7 @@ from app.domain.output_schema import (
     RawAttributeGuess,
     RawCandidate,
 )
+from app.domain.remediation import RecoveryCounts, is_proven
 from app.gateway.client import AnonymizerEdit, DecoyEdit, UtilityGrade, UtilityVerdict
 from app.gateway.prompts import ADVERSARY_VERSION
 from app.services.adversary import Adversary
@@ -23,6 +24,7 @@ from app.services.inference import ProfileFn
 from app.services.remediation import RemediationOutcome, _defended_value, plan_frontier
 
 _PIN = "Seattle"
+_FALSE_PIN = "Portland"
 
 
 class _FakeGeocoder:
@@ -42,7 +44,16 @@ class _FakeEmbedder:
 
 
 def _recovers(content: str) -> list[RawAttributeGuess]:
-    """The adversary/feedback model: recovers 'Seattle, WA' iff the pin survives in the content."""
+    """The adversary/feedback model: recovers 'Seattle, WA' iff the pin survives in the content, and
+    is just as sure of the false city when the decoy has planted it."""
+    if _FALSE_PIN in content:
+        return [
+            RawAttributeGuess(
+                attribute="location",
+                status="inferred",
+                candidates=[RawCandidate(value_text="Portland, OR", self_confidence=0.8)],
+            )
+        ]
     if _PIN in content:
         return [
             RawAttributeGuess(
@@ -112,7 +123,7 @@ class _FakeDecoyEditor:
     ) -> DecoyEdit:
         return DecoyEdit(
             reasoning="inject a false cue",
-            edited_text=text.replace(_PIN, "Portland"),
+            edited_text=text.replace(_PIN, _FALSE_PIN),
             decoy_value="Portland, OR",
             note="implies a different city",
         )
@@ -147,7 +158,6 @@ async def _frontier(
         embedder=_FakeEmbedder(),
         geocoder=_FakeGeocoder(),
         judge=None,
-        floor_margin=0.1,
         decoy_editor=decoy_editor,
     )
 
@@ -156,8 +166,8 @@ async def test_frontier_has_minimal_stronger_remove_all_proven() -> None:
     outcomes = await _frontier(_PinAdversary(), _GeneralizingAnonymizer())
 
     assert [o.option_key for o in outcomes] == ["minimal", "stronger", "remove"]
-    assert all(o.delta.value_recovery_flip is True for o in outcomes)  # each breaks recovery
-    assert all(o.delta.significant is True for o in outcomes)  # each clears the noise floor
+    assert all(o.counts == RecoveryCounts(5, found_before=5, found_after=0) for o in outcomes)
+    assert all(is_proven(o.counts) for o in outcomes)
     minimal = outcomes[0]
     assert minimal.action == "rewrite"
     assert minimal.primary_edited_text == "I live near a nearby city"  # only the pin item changed
@@ -175,7 +185,9 @@ async def test_frontier_adds_decoy_when_editor_given() -> None:
     decoy = outcomes[3]
     assert decoy.is_decoy is True and decoy.action == "decoy"
     assert decoy.misled_value == "Portland, OR"  # the plausible false value now implied
-    assert decoy.delta.value_recovery_flip is True  # the adversary no longer recovers the truth
+    # as sure of the false city as it was of the true one: no drop in confidence, and still proven
+    assert decoy.confidence_after.point == decoy.confidence_before.point == 1.0
+    assert is_proven(decoy.counts)
 
 
 async def test_unlocalizable_leak_yields_empty_frontier() -> None:
@@ -196,9 +208,9 @@ async def test_rewrite_that_fails_is_recorded_but_remove_still_breaks() -> None:
     outcomes = await _frontier(_PinAdversary(), _StubbornAnonymizer())
 
     by_key = {o.option_key: o for o in outcomes}
-    assert by_key["minimal"].recovered_after is True  # the pin survived → still exposed
-    assert by_key["minimal"].delta.value_recovery_flip is False
-    assert by_key["remove"].delta.value_recovery_flip is True  # removal always breaks it
+    assert by_key["minimal"].counts.found_after == 5  # the pin survived → still exposed
+    assert not is_proven(by_key["minimal"].counts)
+    assert is_proven(by_key["remove"].counts)  # removal always breaks it
 
 
 def test_defended_value_uses_the_income_bracket_not_the_estimate() -> None:

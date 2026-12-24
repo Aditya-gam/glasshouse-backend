@@ -35,6 +35,7 @@ from app.domain.output_schema import (
     GeoHierValue,
     Span,
 )
+from app.domain.remediation import RecoveryCounts
 from app.ingestion.canonical import CanonicalTextItem
 from app.main import app
 from app.repositories import export_bundles as bundles_repo
@@ -253,9 +254,7 @@ async def _seed_audit(
             confidence_after=0.2,
             ci_before={"point": 0.8, "lo": 0.7, "hi": 0.9},
             ci_after={"point": 0.2, "lo": 0.1, "hi": 0.3},
-            significant=True,
-            value_recovery_before=True,
-            value_recovery_after=False,
+            counts=RecoveryCounts(attempts=5, found_before=5, found_after=0),
             utility_score={"utility_score": 0.9, "meaning": "fully"},
             is_decoy=False,
             evaluator_engine_version="v1",

@@ -37,9 +37,10 @@ FILES
 READING THE NUMBERS
   calibrated_reliability   How often a result like this one was right in our benchmark, from 0
                            to 1. Empty means there is no benchmark figure for it.
-  value_recovered_before   Whether a second model could still work the value out from your posts,
-  value_recovered_after    before and after a suggested edit.
-  significant              Whether the edit made a larger difference than chance would.
+  attempts                 How often a second model tried to work the value out from your posts,
+                           before a suggested edit and again after it.
+  found_before             In how many of those attempts it found the value before the edit.
+  found_after              The same after the edit.
 
 SPECIAL-CATEGORY DATA
   Birthplace is special-category data. It is included only while your consent for it is active.

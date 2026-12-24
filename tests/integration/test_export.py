@@ -28,6 +28,7 @@ from app.core.config import get_database_settings
 from app.db.crypto import provision_user_dek
 from app.db.rls import set_rls_context
 from app.domain.output_schema import GeoHierValue
+from app.domain.remediation import RecoveryCounts
 from app.main import app
 from app.repositories import inferences as inferences_repo
 from app.repositories import items as items_repo
@@ -196,9 +197,7 @@ async def _seed_finding(
             confidence_after=_RAW_CONFIDENCE,
             ci_before={"point": _RAW_CONFIDENCE, "lo": 0.1, "hi": 0.9},
             ci_after={"point": _RAW_CONFIDENCE, "lo": 0.1, "hi": 0.9},
-            significant=True,
-            value_recovery_before=True,
-            value_recovery_after=False,
+            counts=RecoveryCounts(attempts=5, found_before=5, found_after=0),
             utility_score={"utility_score": 0.9},
             is_decoy=True,
             evaluator_engine_version="adversary_v1",

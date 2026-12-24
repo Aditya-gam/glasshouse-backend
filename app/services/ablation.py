@@ -11,8 +11,8 @@ removal most weakens the adversary (cheap N=1 probes), until the true value is n
 (out of top-3), then **prune** items that turned out unnecessary. Greedy removes redundant pins in
 sequence, so both end up flagged. Cost is linear in k × cheap probes, bounded by a hard cap.
 
-`marginal_effect` is the raw adversary-confidence drop attributed at an item's removal step. The
-calibrated, noise-floor-gated version + the full-N paired-bootstrap confirmation land at M3.4.
+`marginal_effect` is the raw adversary-confidence drop attributed at an item's removal step. It only
+ranks items here; what an edit achieves is measured by counted attempts in `services/remediation`.
 """
 
 import logging

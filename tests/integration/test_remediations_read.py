@@ -1,7 +1,7 @@
 """Integration (M3.8): GET /v1/remediations — the defend screen reads the persisted frontier.
 
 Real Alembic schema, app-role + RLS. Persists a proven frontier directly, then asserts the endpoint
-serves it (status + options + proven after/recovered), synthesizes `cant_break` for an inference
+serves it (status + options + counted attempts), synthesizes `cant_break` for an inference
 with no options, and is RLS-isolated (another user sees nothing). Content never leaves Postgres.
 """
 
@@ -32,6 +32,7 @@ from app.domain.output_schema import (
     Confidence,
     GeoHierValue,
 )
+from app.domain.remediation import RecoveryCounts
 from app.gateway.prompts import ADVERSARY_VERSION
 from app.main import app
 from app.repositories.calibration import upsert_calibration_bucket
@@ -177,9 +178,7 @@ async def _persist_frontier(
                 confidence_after=0.2042,
                 ci_before={"point": 0.8642, "lo": 0.8142, "hi": 0.9142},
                 ci_after={"point": 0.2042, "lo": 0.1042, "hi": 0.3042},
-                significant=True,
-                value_recovery_before=True,
-                value_recovery_after=False,
+                counts=RecoveryCounts(attempts=5, found_before=5, found_after=0),
                 utility_score={"utility_score": utility, "meaning": "mostly"},
                 is_decoy=False,
                 evaluator_engine_version=ADVERSARY_VERSION,
@@ -215,7 +214,9 @@ async def test_list_by_inference_serves_the_proven_frontier(
     assert rem["target"]["value"] == "Seattle, USA"
     assert [o["key"] for o in rem["options"]] == ["minimal", "stronger", "remove"]
     minimal = rem["options"][0]
-    assert minimal["recovered"] is False
+    assert minimal["proven"] is True
+    assert rem["target"]["recovery"] == {"found": 5, "attempts": 5}
+    assert minimal["recovery"] == {"found": 0, "attempts": 5}
     assert minimal["utility"] == 75
     assert minimal["edits"][0]["edited"] == "I live near a nearby city"
 
@@ -266,8 +267,6 @@ async def test_reliability_is_calibrated_or_null_never_raw(
     uncalibrated, calibrated = before[0].json(), after[0].json()
     assert uncalibrated["target"]["before"] is None
     assert [option["after"] for option in uncalibrated["options"]] == [None, None, None]
-    assert uncalibrated["target"]["recovered"] is True  # what holds up without a number
-    assert uncalibrated["options"][0]["recovered"] is False
     assert calibrated["target"]["before"] == {"point": 0.71, "lo": 0.71, "hi": 0.77}
     assert calibrated["options"][0]["after"] == {"point": 0.12, "lo": 0.05, "hi": 0.21}
 

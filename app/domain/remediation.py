@@ -1,10 +1,10 @@
 """Pure helpers for the remediation worker (defend/text-remediation.md, M3.7) — no IO.
 
-The remediation worker proves an edit by re-attacking N times with the held-out adversary. These
-helpers collapse those N stochastic runs into the noise-robust booleans + the persisted shape the
-row needs: the value-recovery verdict (a majority over the runs, not a single lucky/unlucky one) and
-the action classification (a whole-item removal reads as `remove`, anything localized as `rewrite`).
-Kept pure so they are deterministic and unit-tested in isolation (architecture: pure domain core).
+The remediation worker tests an edit by re-attacking with the held-out adversary several times
+before and after it. This module holds what follows from that: the rule that says whether an option
+is proven, from how often the value was found, and the action classification (a whole-item removal
+reads as `remove`, anything localized as `rewrite`). Kept pure so it is deterministic and tested in
+isolation (architecture: pure domain core).
 """
 
 from collections.abc import Sequence
@@ -14,6 +14,8 @@ from typing import Literal
 from app.domain.output_schema import EditOperation
 
 RemediationAction = Literal["rewrite", "remove"]
+
+_MIN_ATTEMPTS = 5
 
 
 @dataclass(frozen=True)
@@ -25,16 +27,36 @@ class SpanChange:
     replacement: str | None  # the edited text; None when the whole item is removed
 
 
-def majority_recovered(recoveries: Sequence[bool]) -> bool:
-    """Whether the true value was recovered in at least half of the N adversary runs.
+@dataclass(frozen=True)
+class RecoveryCounts:
+    """In how many attempts the adversary found the real value, before and after an edit.
 
-    The value-recovery flip is the headline safety claim, so it must be robust to a single
-    stochastic run; a majority (ties count as recovered — fail closed toward "still exposed") is the
-    noise-robust reduction. Empty input → False (no evidence of recovery).
+    The same number of attempts was made on each side. An attempt is one full attack; the value
+    counts as found when it is among the adversary's top three answers. An attack that fails ends
+    the whole run with nothing saved, so every counted attempt was completed.
     """
-    if not recoveries:
+
+    attempts: int
+    found_before: int
+    found_after: int
+
+
+def is_proven(counts: RecoveryCounts | None) -> bool:
+    """Whether an edit demonstrably hides the value: found in at least 4 of 5 attempts before it,
+    and in at most 1 of 5 after.
+
+    Decided on 2026-12-22. For an edit that does nothing, luck passes this at most 3.5% of the time,
+    or 8.9% for any of three options that share one "before" (binomial, independent attempts, worst
+    case). With more attempts the same shares apply, and luck passes less often. Fewer than five
+    prove nothing. None is a row from before attempts were counted.
+
+    The adversary's confidence plays no part: a decoy works by making it sure of a false answer.
+    """
+    if counts is None or counts.attempts < _MIN_ATTEMPTS:
         return False
-    return sum(recoveries) * 2 >= len(recoveries)
+    return (
+        counts.found_before * 5 >= counts.attempts * 4 and counts.found_after * 5 <= counts.attempts
+    )
 
 
 def classify_action(operations: Sequence[EditOperation]) -> RemediationAction:

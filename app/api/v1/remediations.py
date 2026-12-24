@@ -2,9 +2,9 @@
 
 `GET /v1/remediations/{id}` reads one remediation **run**'s frontier (the id is the `run_id` from
 `POST /v1/runs {type:"remediation"}`); `?inference_id=` lists the frontier(s) for an inference, and
-synthesizes a `cant_break` result when a run localized nothing. Each option says whether the value
-can still be recovered, the utility, and the original/edited text (the FE diffs). Reliabilities are
-calibrated or null: the adversary's raw confidence is never returned.
+synthesizes a `cant_break` result when a run localized nothing. Each option says how often the value
+was still found and whether that proves it, the utility, and the original/edited text (the FE
+diffs). Reliabilities are calibrated or null: the adversary's raw confidence is never returned.
 Advise-only: responses are suggestions + proven deltas; the product never applies them. Not logged.
 A special-category (Art. 9) target is readable only under valid `art9_inference` consent; without it
 the remediation reads as absent, since the edits alone would reveal what was inferred.

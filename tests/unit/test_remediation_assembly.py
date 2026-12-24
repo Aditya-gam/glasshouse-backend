@@ -3,10 +3,12 @@
 from decimal import Decimal
 
 from app.api.v1.remediation_assembly import assemble_cant_break, assemble_remediation
-from app.api.v1.schemas import Reliability
+from app.api.v1.schemas import RecoveryCount, Reliability
+from app.domain.remediation import RecoveryCounts
 from app.repositories.remediations import FrontierRow
 
 _BEFORE = Reliability(point=0.86, lo=0.80, hi=0.90)
+_PROVEN = RecoveryCounts(attempts=5, found_before=5, found_after=0)
 _ITEMS = {"a": "I live near Seattle"}
 _MAP = {
     bucket: Decimal(reliability)
@@ -23,8 +25,7 @@ _MAP = {
 def _row(
     option_key: str,
     *,
-    significant: bool = True,
-    flip: bool = True,
+    counts: RecoveryCounts | None = _PROVEN,
     is_decoy: bool = False,
     action: str = "rewrite",
     edited: str | None = "I live near a nearby city",
@@ -47,9 +48,7 @@ def _row(
         confidence_after=Decimal("0.20"),
         ci_before={"point": 0.86, "lo": 0.80, "hi": 0.90},
         ci_after={"point": 0.20, "lo": 0.10, "hi": 0.30},
-        significant=significant,
-        value_recovery_before=True,
-        value_recovery_after=not flip,
+        counts=counts,
         utility_score={"utility_score": 0.75, "meaning": "mostly"},
         is_decoy=is_decoy,
         evaluator_engine_version="adversary_v1",
@@ -63,14 +62,16 @@ def test_proven_frontier_maps_options_and_edits() -> None:
         attribute="location", value="Seattle, WA", rows=rows, item_texts=_ITEMS, calibration=_MAP
     )
 
-    assert rem.status == "proven"  # an option clears the floor AND flips recovery
+    assert rem.status == "proven"
+    assert rem.target.recovery == RecoveryCount(found=5, attempts=5)
     assert [o.key for o in rem.options] == ["minimal", "stronger", "remove"]
     assert rem.target.before == Reliability(point=0.70, lo=0.70, hi=0.75)
     assert rem.target.value == "Seattle, WA"
 
     minimal = rem.options[0]
     assert minimal.truthful is True
-    assert minimal.recovered is False
+    assert minimal.proven is True
+    assert minimal.recovery == RecoveryCount(found=0, attempts=5)
     assert minimal.after == Reliability(point=0.15, lo=0.05, hi=0.25)  # calibrated, not 0.20
     assert minimal.utility == 75
     assert minimal.utility_label == "Mostly preserved"
@@ -85,8 +86,21 @@ def test_proven_frontier_maps_options_and_edits() -> None:
     assert remove.edits[0].remove is True
 
 
+def test_each_option_is_proven_on_its_own_attempts() -> None:
+    # found in 2 of 5 is no longer "most", but it is not proven either, whatever the others show.
+    weak = RecoveryCounts(attempts=5, found_before=5, found_after=2)
+    rows = [_row("minimal", counts=weak), _row("remove", action="remove")]
+
+    rem = assemble_remediation(
+        attribute="location", value="Seattle, WA", rows=rows, item_texts=_ITEMS, calibration=_MAP
+    )
+
+    assert rem.status == "proven"
+    assert [option.proven for option in rem.options] == [False, True]
+
+
 def test_within_noise_when_no_option_is_proven() -> None:
-    rows = [_row("minimal", significant=False, flip=False)]
+    rows = [_row("minimal", counts=RecoveryCounts(attempts=5, found_before=5, found_after=2))]
 
     rem = assemble_remediation(
         attribute="location", value="Seattle, WA", rows=rows, item_texts=_ITEMS, calibration=_MAP
@@ -95,28 +109,18 @@ def test_within_noise_when_no_option_is_proven() -> None:
     assert rem.status == "within_noise"  # options exist but none is a proven win
 
 
-def test_significant_drop_without_a_recovery_flip_is_within_noise() -> None:
-    # a confidence drop that clears the floor but the adversary STILL recovers the true value is not
-    # a win — status must be within_noise, never a fake "proven" (the flip guard).
-    rows = [_row("minimal", significant=True, flip=False)]
-
+def test_a_row_from_before_attempts_were_counted_is_never_proven() -> None:
     rem = assemble_remediation(
-        attribute="location", value="Seattle, WA", rows=rows, item_texts=_ITEMS, calibration=_MAP
+        attribute="location",
+        value="Seattle, WA",
+        rows=[_row("minimal", counts=None)],
+        item_texts=_ITEMS,
+        calibration=_MAP,
     )
 
     assert rem.status == "within_noise"
-
-
-def test_recovery_flip_that_does_not_clear_the_floor_is_within_noise() -> None:
-    # the true value flips out of the top-3, but the drop is within the noise floor — not proven
-    # (the significance guard). Both guards must hold for `proven`.
-    rows = [_row("minimal", significant=False, flip=True)]
-
-    rem = assemble_remediation(
-        attribute="location", value="Seattle, WA", rows=rows, item_texts=_ITEMS, calibration=_MAP
-    )
-
-    assert rem.status == "within_noise"
+    assert rem.target.recovery is None
+    assert (rem.options[0].proven, rem.options[0].recovery) == (False, None)
 
 
 def test_empty_frontier_is_cant_break() -> None:

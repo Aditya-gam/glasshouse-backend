@@ -198,7 +198,7 @@ async def list_evidence(
 async def list_remediations(
     conn: AsyncConnection, user_id: UUID, master_key: str, *, art9: bool
 ) -> list[Row]:
-    """Suggested edits, and whether each one stopped the value from being recovered."""
+    """Suggested edits, and how often the value was found before and after each one."""
     return await _rows(
         conn,
         text(
@@ -209,8 +209,7 @@ async def list_remediations(
             "       ELSE decrypt_field(app_user_id(), r.edited_text_ct, :mk) END AS edited_text, "
             "  CASE WHEN m.withheld THEN NULL ELSE r.span_changes END AS changes, "
             "  CASE WHEN m.withheld THEN NULL ELSE r.misled_value END AS decoy_value, "
-            "  r.significant, r.value_recovery_before AS value_recovered_before, "
-            "  r.value_recovery_after AS value_recovered_after, r.utility_score AS utility "
+            "  r.attempts, r.found_before, r.found_after, r.utility_score AS utility "
             "FROM remediations r "
             "JOIN profiles p ON p.id = r.profile_id AND p.user_id = :user_id "
             "JOIN inferences i ON i.id = r.inference_id "

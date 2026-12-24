@@ -454,6 +454,12 @@ class Remediation(_UuidPk, _Timestamped, Base):
             "option_key IN ('minimal','stronger','remove','decoy')",
             name="ck_remediation_option_key",
         ),
+        CheckConstraint(
+            "num_nulls(attempts, found_before, found_after) = 3 "
+            "OR (num_nulls(attempts, found_before, found_after) = 0 AND attempts > 0 "
+            "AND found_before BETWEEN 0 AND attempts AND found_after BETWEEN 0 AND attempts)",
+            name="ck_remediation_counts",
+        ),
     )
 
     profile_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("profiles.id", ondelete="CASCADE"))
@@ -471,9 +477,10 @@ class Remediation(_UuidPk, _Timestamped, Base):
     confidence_after: Mapped[Decimal | None] = mapped_column(Numeric)
     ci_before: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     ci_after: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
-    significant: Mapped[bool | None] = mapped_column(Boolean)
-    value_recovery_before: Mapped[bool | None] = mapped_column(Boolean)
-    value_recovery_after: Mapped[bool | None] = mapped_column(Boolean)
+    # how often the adversary found the value; null on rows from before attempts were counted
+    attempts: Mapped[int | None] = mapped_column(Integer)
+    found_before: Mapped[int | None] = mapped_column(Integer)
+    found_after: Mapped[int | None] = mapped_column(Integer)
     utility_score: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     is_decoy: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
     evaluator_engine_version: Mapped[str | None] = mapped_column(Text)
