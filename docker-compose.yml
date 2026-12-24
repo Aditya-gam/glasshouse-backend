@@ -1,6 +1,7 @@
 # Local dev stack.
 #   default profile : db + redis + seaweedfs + api (hot-reload) + worker
-#   gateway profile : LiteLLM Proxy + Ollama — `docker compose --profile gateway up` (wired at T3/M1.5)
+#   gateway profile : LiteLLM Proxy + Ollama — `docker compose --profile gateway up`
+#   claude profile  : LiteLLM Proxy + Claude, paid — see "Models" in the README
 
 # The api and the worker are the same code against the same services.
 x-app: &app
@@ -10,6 +11,9 @@ x-app: &app
   volumes:
     - .:/app                # bind-mount source for hot-reload
     - venv:/app/.venv       # mask the host path; seeded from the image's baked venv
+  tmpfs:
+    - /app/gateway          # hides gateway/.env (the provider key) from every app container
+    - /app/.claude          # and the copies in git worktrees, which live inside the checkout
   depends_on:
     db:
       condition: service_healthy
@@ -24,6 +28,7 @@ x-app-environment: &app-environment
   APP_DATABASE_URL: postgresql+asyncpg://glasshouse_app:glasshouse_app@db:5432/glasshouse
   REDIS_URL: redis://redis:6379
   STORAGE_ENDPOINT_URL: http://seaweedfs:8333
+  LITELLM_BASE_URL: http://litellm:4000   # either model profile; audits fail without one
 
 services:
   db:
@@ -101,32 +106,89 @@ services:
   worker:
     <<: *app
     command: ["arq", "app.workers.queue.WorkerSettings"]
-    environment:
-      <<: *app-environment
-      LITELLM_BASE_URL: http://litellm:4000   # the `gateway` profile; audits fail without it
+    environment: *app-environment
 
-  # --- gateway profile: the model egress; real config + slots land at T3/M1.5 ---
-  litellm:
-    image: ghcr.io/berriai/litellm:main-stable
+  # --- the model egress. Run one of the two profiles at a time; both answer on 127.0.0.1:4000 ---
+  # v1.107.0 of this image was backdoored on 2026-10-21 and stole provider keys, also under the tags
+  # `latest` and `main-stable`. So: a version AND a digest, never a floating tag. Checked on
+  # 2026-12-22 for this one: the digest at ghcr.io; the signature of BerriAI's release workflow
+  # (cosign, with a wrong identity as control); no cook.pth, cook.py or sitecustomize.py in the root
+  # of site-packages and no match with the published hashes; and GitHub's advisories, whose fixes of
+  # 2026-12-18 need at least 1.108.33 on this long-term-support line. Repeat all of it to upgrade.
+  litellm:                          # profile `gateway`: local models, $0
+    image: &litellm-image ghcr.io/berriai/litellm:v1.108.33@sha256:3cb4df70b7ef8029c6b8cbf7421b11b96e4eee9636bb8e49bdf47f4737eef35c
     profiles: ["gateway"]
     command: ["--config", "/app/config.yaml", "--port", "4000"]
+    environment: &litellm-environment
+      LITELLM_LOCAL_MODEL_COST_MAP: "true"   # prices from the pinned image, not from the internet
+      LITELLM_LOG: CRITICAL   # at ERROR it writes a failed call's error, which can quote the user
+      DISABLE_ADMIN_UI: "true"
     volumes:
       - ./gateway/config.yaml:/app/config.yaml:ro
     ports:
-      - "4000:4000"
+      - "127.0.0.1:4000:4000"
     depends_on:
       - ollama
 
   ollama:
-    image: ollama/ollama:latest
+    image: ollama/ollama:0.40.25@sha256:d77166071334b4e4f1047054cbf9492e444b2d34dcd4b4dea571ef3aeeed896d
     profiles: ["gateway"]
     ports:
-      - "11434:11434"
+      - "127.0.0.1:11434:11434"
     volumes:
       - ollama:/root/.ollama
+
+  litellm-claude:                   # profile `claude`: paid
+    image: *litellm-image
+    profiles: ["claude"]
+    command: ["--config", "/app/config.yaml", "--port", "4000"]
+    env_file: gateway/.env          # the only place the Anthropic key exists
+    environment:
+      <<: *litellm-environment
+      DATABASE_URL: postgresql://litellm:litellm@gateway-db:5432/litellm
+    volumes:
+      - ./gateway/config.claude.yaml:/app/config.yaml:ro
+      - ./gateway/issue_key.py:/app/issue_key.py:ro
+    ports:
+      - "127.0.0.1:4000:4000"
+    networks:
+      default:
+        aliases: [litellm]          # the name the app uses for either proxy
+      gateway:
+    depends_on:
+      gateway-db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:4000/health/liveliness')"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+
+  # The virtual key and what it has spent. Apart from the app's database, on a network the app is not
+  # on, so that the app can't change its own budget.
+  gateway-db:
+    image: pgvector/pgvector:pg16
+    profiles: ["claude"]
+    environment:
+      POSTGRES_USER: litellm
+      POSTGRES_PASSWORD: litellm
+      POSTGRES_DB: litellm
+    networks: [gateway]
+    volumes:
+      - gatewaydata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U litellm -d litellm"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+networks:
+  gateway:
+    internal: true
 
 volumes:
   pgdata:
   objects:
   venv:
   ollama:
+  gatewaydata:

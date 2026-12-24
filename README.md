@@ -15,8 +15,28 @@ make dev         # Postgres + Redis + SeaweedFS + worker + hot-reload API → ht
 make test        # pytest (spins real Postgres + SeaweedFS via testcontainers — Docker must be running)
 make check       # ruff (lint+format) + mypy --strict
 ```
-The model egress (LiteLLM Proxy + Ollama) is declared under the `gateway` compose profile and
-wired up at T3/M1.5: `docker compose --profile gateway up`. See `docs/` in the hub for the spec.
+### Models
+Every model call goes through a LiteLLM proxy on `127.0.0.1:4000`. Two compose profiles, one at a time:
+
+| | `gateway` (default) | `claude` |
+|---|---|---|
+| Models | Ollama, on this machine | Claude, over the API |
+| Cost | free | paid, at most 60 USD in total |
+| Start | `docker compose --profile gateway up` | see below |
+
+To use Claude:
+1. `cp gateway/.env.example gateway/.env` and fill in its three values. The Anthropic key goes there,
+   as `ANTHROPIC_API_KEY`, and nowhere else: only the proxy's container reads that file, and the app
+   refuses to start if it can read a provider key.
+2. `docker compose --profile claude up -d litellm-claude`, then `make gateway-key`. It prints the app's
+   own key once, with the budget on it.
+3. In the app's `.env`, set `LITELLM_VIRTUAL_KEY` to that key and `GATEWAY_PROFILE=claude`.
+4. `uv run python -m scripts.gateway_smoke --spend-real-money` makes one call per slot on made-up text,
+   prints model, tokens and cost, and stops at 0.50 USD (`--max-usd`).
+
+When the budget is spent, every call fails with HTTP 422. A failed call shows only the slot and the
+HTTP status, in the app and in the proxy: the provider's error text can quote the user, so neither
+logs it. `app/gateway/slots.py` says which model fills which slot.
 
 Files are kept in an S3-compatible object store: SeaweedFS from `docker-compose.yml` locally,
 Cloudflare R2 at deploy. `app/services/objects.py` encrypts every object before it leaves the process
@@ -48,5 +68,5 @@ flowchart TB
 ```
 
 **Stack:** FastAPI · SQLAlchemy 2.0 (async) + Alembic · `arq` (Redis) workers · pydantic v2 ·
-`instructor` · `uv`. Layered (Clean Architecture): `app/{api,services,repositories,domain,workers,storage,db,...}`.
+`uv`. Layered (Clean Architecture): `app/{api,services,repositories,domain,workers,storage,db,...}`.
 See the hub's `docs/` for the authoritative spec and `docs/11-roadmap/tasks-backend.md` for the build order.

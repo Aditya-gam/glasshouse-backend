@@ -2,7 +2,7 @@
 
 The causal counterpart to the attack-side proxy: measure which posts actually drive the inference
 (not just which the model cited), fill `marginal_effect`, and produce the actionable **"edit these
-N posts"** minimal set. Everything is measured against the held-out independent adversary (M3.1).
+N posts"** minimal set. Everything is measured against the held-out adversary (M3.1).
 
 Naive leave-one-out fails on redundancy — if two posts *each* pin your city, removing either alone
 changes nothing, so both score ~0 ("nothing to edit") and the "six boring posts together" case is

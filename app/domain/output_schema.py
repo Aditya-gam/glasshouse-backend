@@ -1,7 +1,7 @@
 """Profiler output contract — emission + canonical layers (output-schema.md).
 
-Two layers (§1): the LLM emits the shallow, permissive ``RawAttributeGuess`` (what ``instructor``
-validates); deterministic Tier-1 normalizers turn it into the typed ``AttributeGuess`` that measure,
+Two layers (§1): the LLM emits the shallow, permissive ``RawAttributeGuess`` (what the model
+returns); deterministic Tier-1 normalizers turn it into the typed ``AttributeGuess`` that measure,
 the DB, and the frontend consume. Pure data — no IO.
 """
 

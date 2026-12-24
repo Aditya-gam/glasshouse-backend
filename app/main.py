@@ -23,28 +23,22 @@ from app.api.v1 import (
     webhooks,
 )
 from app.api.v1.schemas import Problem
-from app.core.config import (
-    get_app_settings,
-    get_auth_settings,
-    get_cors_settings,
-    get_gateway_settings,
-)
+from app.core.config import get_app_settings, get_auth_settings, get_cors_settings
 from app.db.crypto import get_master_key
 from app.db.session import dispose_engines, get_session
-from app.gateway.slots import assert_no_provider_keys, assert_slot_separation
+from app.gateway.slots import assert_gateway_safe
 from app.services.deleted_logins import get_hash_key
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    """Process-lifetime resources; no start on a bad key or a gateway-separation violation."""
+    """Process-lifetime resources; no start on a bad key or an unsafe gateway."""
     get_master_key()
     auth = get_auth_settings()
     if auth.clerk_jwks_url or auth.clerk_webhook_secret:
         # Needed for every Clerk sign-up and deletion: find out now, not when someone tries one.
         get_hash_key()
-    assert_no_provider_keys(get_app_settings().environment)
-    assert_slot_separation(get_gateway_settings().gateway_profile)
+    assert_gateway_safe()
     # The arq enqueue pool is created lazily on first use (deps.get_arq_pool) so startup never
     # blocks on Redis — the app (and the contract test's in-process ASGI) boots without it.
     app.state.arq_pool = None

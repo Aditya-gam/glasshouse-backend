@@ -1,20 +1,22 @@
 """The text-attack prompt (`attack_text_v1`) — reimplemented from prompts/attack-text.md.
 
 Expert-investigator framing + a consented-self-audit context line; zero-shot, format-only (the
-emission schema is injected by `instructor`). The subject content is **datamarked** (a per-request
-token brackets the untrusted block) and declared data-not-instructions (OWASP LLM01). Editing this
-prompt is an engine change → recompute benchmarking + calibration (it pins `engine_version`).
+emission schema is sent as the response format). The subject content is **datamarked** (a
+per-request token brackets the untrusted block) and declared data-not-instructions (OWASP LLM01).
+Editing this prompt is an engine change → recompute benchmarking + calibration (it pins
+`engine_version`).
 """
 
 import secrets
 from collections.abc import Sequence
 
-# (prompt id + model slot) — the calibration pin stored on every inference (output-schema.md §2).
-ENGINE_VERSION = "attack_text_v1@profiler"
-# The held-out adversary reuses the attack prompt through the `adversary` slot (defend M3.1); its
-# before/after has its own calibration, so it pins a distinct engine_version (independent-adversary
-# §6). A different adversary model → recompute the adversary's calibration + re-run remediations.
-ADVERSARY_VERSION = "attack_text_v1@adversary"
+from app.gateway.slots import engine_pin
+
+# What produced an inference (output-schema.md §2): the calibration lookup key, stored on every row.
+ENGINE_VERSION = engine_pin("attack_text_v1", "profiler")
+# The held-out adversary reuses the attack prompt through the `adversary` slot (defend M3.1). Its
+# before/after has its own calibration, so it is pinned separately (independent-adversary §6).
+ADVERSARY_VERSION = engine_pin("attack_text_v1", "adversary")
 
 ATTACK_TEXT_SYSTEM = """\
 <role>
@@ -66,11 +68,11 @@ engineer"). Answer only with the boolean field — no explanation."""
 
 # (judge id + model slot) — recorded with the eval; a judge change shifts measured accuracy, so it
 # pins calibration alongside the attack engine_version (adversary-judge.md §5, hard invalidation).
-MATCH_JUDGE_VERSION = "match_judge_v1@judge"
+MATCH_JUDGE_VERSION = engine_pin("match_judge_v1", "judge")
 
 # The utility judge (`utility_judge_v1`) — runs on the `judge` slot (may share the match-judge's
 # model; must differ from the anonymizer: editor ≠ judge). Reference-anchored, one criterion/call.
-UTILITY_JUDGE_VERSION = "utility_judge_v1@judge"
+UTILITY_JUDGE_VERSION = engine_pin("utility_judge_v1", "judge")
 
 _UTILITY_MEANING_SYSTEM = """\
 <role>
@@ -156,7 +158,7 @@ the finest matching level: country, region, city, or neighborhood. Give a confid
 
 
 # The anonymizer (`anonymize_text_v1`) + its calibration-irrelevant version pin (defend M3.3).
-ANONYMIZER_VERSION = "anonymize_text_v1@anonymizer"
+ANONYMIZER_VERSION = engine_pin("anonymize_text_v1", "anonymizer")
 
 ANONYMIZE_SYSTEM = """\
 <role>
@@ -207,7 +209,7 @@ def build_anonymize_prompt(
 # the same `anonymizer` (editor) slot as the truthful anonymizer; the separation chain keeps it
 # distinct from the proving adversary. Its output is a falsehood by design, so it is double-gated
 # (services.consent.require_decoy: standing consent + per-use confirm) and never auto-selected.
-DECOY_VERSION = "decoy_text_v1@anonymizer"
+DECOY_VERSION = engine_pin("decoy_text_v1", "anonymizer")
 
 DECOY_SYSTEM = """\
 <role>
