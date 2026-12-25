@@ -17,7 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from testcontainers.postgres import PostgresContainer
 
 from alembic import command
-from app.core.config import get_database_settings
+from app.core.config import get_consent_settings, get_database_settings
 from app.db.crypto import provision_user_dek
 from app.db.rls import set_rls_context
 from app.domain.output_schema import (
@@ -36,6 +36,7 @@ from app.repositories.remediations import insert_remediation
 from app.repositories.runs import insert_run_v2
 from app.services.consent import ConsentRequiredError
 from app.services.inference import persist_attribute_guess
+from app.services.live_run import LiveRun, claim_run
 from app.services.remediation import execute_remediation_run
 
 _MASTER_KEY = "test-master-key-not-a-real-secret"
@@ -189,7 +190,20 @@ async def _seed_user(owner_engine: AsyncEngine) -> uuid.UUID:
             await conn.execute(text("INSERT INTO users DEFAULT VALUES RETURNING id"))
         ).scalar_one()
         await provision_user_dek(conn, user_id, _MASTER_KEY)
+        await conn.execute(
+            text(
+                "INSERT INTO consents (user_id, purpose, policy_version) "
+                "VALUES (:u, 'self_audit', :v)"
+            ),
+            {"u": user_id, "v": get_consent_settings().current_policy_version},
+        )
     return user_id
+
+
+async def _claim(app_engine: AsyncEngine, run_id: uuid.UUID, user_id: uuid.UUID) -> LiveRun:
+    run = await claim_run(app_engine, run_id, user_id)
+    assert run is not None
+    return run
 
 
 async def _seed_remediation(app_engine: AsyncEngine, user_id: uuid.UUID) -> uuid.UUID:
@@ -305,21 +319,17 @@ async def test_art9_target_without_consent_fails_closed(
     )
     run_id, inference_id = await _seed_inference(app_engine, user_id, birthplace)
 
-    async with app_engine.connect() as conn, conn.begin():
-        await set_rls_context(conn, user_id)
-        with pytest.raises(ConsentRequiredError):
-            await execute_remediation_run(
-                conn,
-                run_id,
-                _UnusedGateway(),
-                _UnusedEmbedder(),
-                _UnusedPii(),
-                _UnusedGeocoder(),
-                owner_user_id=user_id,
-                master_key=_MASTER_KEY,
-                target_inference_id=inference_id,
-                allow_special_category=False,  # art9 consent absent → fail closed before any model
-            )
+    run = await _claim(app_engine, run_id, user_id)
+    with pytest.raises(ConsentRequiredError):  # before any model
+        await execute_remediation_run(
+            run,
+            _UnusedGateway(),
+            _UnusedEmbedder(),
+            _UnusedPii(),
+            _UnusedGeocoder(),
+            master_key=_MASTER_KEY,
+            target_inference_id=inference_id,
+        )
 
 
 async def test_abstained_target_succeeds_with_no_row(
@@ -330,20 +340,15 @@ async def test_abstained_target_succeeds_with_no_row(
     abstained = AttributeGuess(attribute="age", modality="text", status="abstained", candidates=[])
     run_id, inference_id = await _seed_inference(app_engine, user_id, abstained)
 
-    async with app_engine.connect() as conn, conn.begin():
-        await set_rls_context(conn, user_id)
-        await execute_remediation_run(
-            conn,
-            run_id,
-            _UnusedGateway(),
-            _UnusedEmbedder(),
-            _UnusedPii(),
-            _UnusedGeocoder(),
-            owner_user_id=user_id,
-            master_key=_MASTER_KEY,
-            target_inference_id=inference_id,
-            allow_special_category=True,
-        )
+    await execute_remediation_run(
+        await _claim(app_engine, run_id, user_id),
+        _UnusedGateway(),
+        _UnusedEmbedder(),
+        _UnusedPii(),
+        _UnusedGeocoder(),
+        master_key=_MASTER_KEY,
+        target_inference_id=inference_id,
+    )
 
     assert await _run_status(app_engine, user_id, run_id) == "succeeded"
     assert await _remediation_count(app_engine, user_id, run_id) == 0  # nothing to remediate

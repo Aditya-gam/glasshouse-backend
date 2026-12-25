@@ -13,6 +13,7 @@ because a free external API blipped. The resolved place is **never logged** (it 
 
 import asyncio
 import logging
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Literal, Protocol
 
@@ -47,6 +48,18 @@ class NullGeocoder:
 
     async def resolve(self, place: str) -> GeoResolution | None:
         return None
+
+
+class CheckedGeocoder:
+    """Runs `check` before a place leaves the app; what it raises reaches the caller."""
+
+    def __init__(self, geocoder: Geocoder, check: Callable[[], Awaitable[None]]) -> None:
+        self._geocoder = geocoder
+        self._check = check
+
+    async def resolve(self, place: str) -> GeoResolution | None:
+        await self._check()
+        return await self._geocoder.resolve(place)
 
 
 def _precision_from_fcode(fcode: str) -> PrecisionLevel:

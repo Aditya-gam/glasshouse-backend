@@ -6,6 +6,7 @@ the DEK never enters this process. Every statement runs under the caller's RLS
 context (see `app.db.rls`), which scopes rows to the owner.
 """
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from uuid import UUID
@@ -87,15 +88,30 @@ class RetrievedItem:
 async def list_items_with_text(
     conn: AsyncConnection, profile_id: UUID, master_key: str
 ) -> list[RetrievedItem]:
-    """The profile's items (id + decrypted text), RLS-scoped on top. Recall-first source."""
+    """The profile's items (id + decrypted text), RLS-scoped on top. Recall-first source.
+
+    Without the expired ones, which the next purge deletes.
+    """
     result = await conn.execute(
         text(
             "SELECT id, decrypt_field(owner_user_id, text_ct, :mk) FROM items "
-            "WHERE profile_id = :profile_id"
+            "WHERE profile_id = :profile_id AND (expires_at IS NULL OR expires_at > now())"
         ),
         {"mk": master_key, "profile_id": profile_id},
     )
     return [RetrievedItem(id=row[0], text=row[1]) for row in result]
+
+
+async def list_current_ids(conn: AsyncConnection, item_ids: Iterable[UUID]) -> set[UUID]:
+    """Those of `item_ids` that still exist and have not expired (RLS-scoped)."""
+    result = await conn.execute(
+        text(
+            "SELECT id FROM items WHERE id = ANY(:ids) "
+            "AND (expires_at IS NULL OR expires_at > now())"
+        ),
+        {"ids": list(item_ids)},
+    )
+    return set(result.scalars())
 
 
 async def search_item_ids_by_embedding(

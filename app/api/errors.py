@@ -162,7 +162,7 @@ async def _stale_policy_handler(request: Request, exc: Exception) -> JSONRespons
 
 
 async def _erasure_busy_handler(request: Request, exc: Exception) -> JSONResponse:
-    """A job of the user's is still running, so nothing was erased → 503; retry the call."""
+    """A job of the user's is still saving, so nothing was erased → 503; retry the call."""
     return _problem(
         status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
         title="Account is in use",

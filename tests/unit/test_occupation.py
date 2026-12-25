@@ -1,6 +1,7 @@
 """Unit (M1.8b): occupation self-consistency via the semantic judge + the string fallback."""
 
 from app.domain.output_schema import AttributeGuess, Candidate, Confidence, FreeTextValue
+from app.gateway.client import CallFailedError
 from app.services.occupation import (
     GatewayOccupationJudge,
     StringMatchJudge,
@@ -37,7 +38,7 @@ class _FakeJudge:
 
 class _BrokenGateway:
     async def judge_same(self, a: str, b: str) -> bool:
-        raise RuntimeError("judge down")
+        raise CallFailedError("judge", 503)
 
 
 class _OkGateway:

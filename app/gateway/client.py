@@ -10,7 +10,7 @@ status. The library's own errors carry the model's answer or the provider's erro
 quote the user. Privacy rule: never log request/response bodies (only metadata).
 """
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol
 
@@ -143,17 +143,27 @@ class GatewayClient:
         self,
         settings: GatewaySettings | None = None,
         *,
+        before_request: Callable[[], Awaitable[None]] | None = None,
         on_usage: Callable[[CallUsage], None] | None = None,
     ) -> None:
+        """`before_request` can stop a request by raising: what it raises reaches the caller."""
         self._settings = settings or get_gateway_settings()
+        self._before_request = before_request
         self._on_usage = on_usage
         self._client = AsyncOpenAI(
             base_url=self._settings.litellm_base_url,
-            # The client requires a non-empty key; a keyless local proxy still needs a placeholder.
-            # The proxy enforces the real virtual key and its budget.
-            api_key=self._settings.litellm_virtual_key or "sk-local-dev",
+            api_key=self._key_for_one_request,
             timeout=self._settings.gateway_timeout_seconds,
         )
+
+    async def _key_for_one_request(self) -> str:
+        """The proxy's virtual key. The library asks for it before every attempt, retries included,
+        so nothing is sent again once `before_request` objects."""
+        if self._before_request is not None:
+            await self._before_request()
+        # The client requires a non-empty key; a keyless local proxy still needs a placeholder.
+        # The proxy enforces the real virtual key and its budget.
+        return self._settings.litellm_virtual_key or "sk-local-dev"
 
     def _sampling(self, slot: Slot, temperature: float) -> dict[str, Any]:
         """The model's own setting: Claude takes an effort and rejects a temperature."""

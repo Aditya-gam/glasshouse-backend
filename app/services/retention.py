@@ -29,8 +29,8 @@ def content_expiry() -> datetime:
 async def purge_expired_content(owner_engine: AsyncEngine) -> int:
     """Delete everyone's expired posts and the copies of their text; returns how many posts went.
 
-    One transaction per user, so one failure doesn't stop the rest. A user whose audit is running is
-    skipped after `_LOCK_WAIT_MS` and picked up by the next sweep.
+    One transaction per user, so one failure doesn't stop the rest. A user for whom a job is saving
+    results is skipped after `_LOCK_WAIT_MS` and picked up by the next sweep.
     """
     async with owner_engine.begin() as conn:
         undated = await retention_repo.date_undated_content(
