@@ -1447,7 +1447,7 @@
         "type": "object"
       },
       "RunStatus": {
-        "description": "Poll response for a run. `type` \u2208 attack | eval | remediation | ingestion | export.",
+        "description": "Poll response for a run. `type` \u2208 attack | eval | remediation | ingestion | export.\n\n`error` is a code that says why a run `failed`, or null where the user can't act on the reason:\n`consent_missing` (a consent it relied on was withdrawn), `consent_outdated` (the policy text\nchanged) or `interrupted` (the worker stopped; start a new run). Treat an unknown code as null.",
         "properties": {
           "engine_version": {
             "anyOf": [
@@ -4631,7 +4631,7 @@
     },
     "/v1/runs/{run_id}:cancel": {
       "post": {
-        "description": "Request cancellation. A queued/running run is marked `canceled` (the worker won't start, or\nwon't finish, a canceled run); a terminal run is unchanged. 404 if absent or RLS-hidden.\n\nThe transition is status-guarded, so it never overwrites a run that finished concurrently \u2014\nthe re-read returns the run's true current status.",
+        "description": "Cancel a queued or running run. A running one sends nothing more to a model and saves no\nresults; at most the model call in progress finishes. A terminal run is unchanged. 404 if absent\nor RLS-hidden.\n\nThe transition is status-guarded, so it never overwrites a run that finished concurrently \u2014\nthe re-read returns the run's true current status.",
         "operationId": "cancel_run_v1_runs__run_id__cancel_post",
         "parameters": [
           {

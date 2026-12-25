@@ -2,7 +2,7 @@
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 from uuid import UUID
 
@@ -19,6 +19,7 @@ class RunRow:
     engine_version: str | None
     created_at: datetime
     finished_at: datetime | None
+    error: str | None  # a code, never content
 
 
 def _to_run_row(row: Any) -> RunRow:
@@ -30,6 +31,7 @@ def _to_run_row(row: Any) -> RunRow:
         engine_version=row[4],
         created_at=row[5],
         finished_at=row[6],
+        error=row[7],
     )
 
 
@@ -71,7 +73,7 @@ async def get_run_by_idempotency_key(
     result = await conn.execute(
         text(
             "SELECT r.id, r.profile_id, r.type, r.status, r.engine_version, r.created_at, "
-            "  r.finished_at FROM runs r "
+            "  r.finished_at, r.error FROM runs r "
             "JOIN profiles p ON p.id = r.profile_id AND p.user_id = :user_id "
             "WHERE r.idempotency_key = :idem"
         ),
@@ -89,7 +91,7 @@ async def get_active_run(
     """The profile's newest queued or running run of one type (RLS-scoped), or None."""
     result = await conn.execute(
         text(
-            "SELECT id, profile_id, type, status, engine_version, created_at, finished_at "
+            "SELECT id, profile_id, type, status, engine_version, created_at, finished_at, error "
             "FROM runs WHERE profile_id = :profile_id AND type = :type "
             "AND status IN ('queued', 'running') ORDER BY created_at DESC, id DESC LIMIT 1"
         ),
@@ -108,23 +110,56 @@ async def set_run_status_where(
     *,
     allowed_from: Sequence[str],
     finished: bool = False,
+    error: str | None = None,
 ) -> bool:
     """Transition a run to `status` only if it is currently in `allowed_from`; True if applied.
 
     The guard serializes the worker and the cancel endpoint on the row (a plain `WHERE id` races):
     the worker claims `queued → running`, terminal transitions apply only from `running`, and cancel
     applies only from `queued`/`running` — so a canceled run is never resurrected and a finished run
-    is never overwritten. Stamps `finished_at` at a terminal state.
+    is never overwritten. Stamps `finished_at` at a terminal state. `error` is a code that clients
+    read, never content.
     """
     result = await conn.execute(
         text(
             "UPDATE runs SET status = :status, "
-            "finished_at = CASE WHEN :finished THEN now() ELSE finished_at END "
+            "finished_at = CASE WHEN :finished THEN now() ELSE finished_at END, "
+            "error = CAST(:error AS text) "
             "WHERE id = :id AND status = ANY(:allowed) RETURNING id"
         ),
-        {"status": status, "finished": finished, "id": run_id, "allowed": list(allowed_from)},
+        {
+            "status": status,
+            "finished": finished,
+            "error": error,
+            "id": run_id,
+            "allowed": list(allowed_from),
+        },
     )
     return result.first() is not None
+
+
+async def delete_queued_run(conn: AsyncConnection, run_id: UUID) -> None:
+    """Remove a run whose job could not be queued; a no-op once a worker has claimed it."""
+    await conn.execute(
+        text("DELETE FROM runs WHERE id = :id AND status = 'queued'"), {"id": run_id}
+    )
+
+
+async def fail_abandoned_model_runs(
+    conn: AsyncConnection, *, older_than: timedelta, error: str
+) -> int:
+    """Fail unfinished attack and remediation runs older than any job. Privileged: every user's."""
+    # Raise if RLS would hide rows from this role, instead of reporting that nothing is abandoned.
+    await conn.execute(text("SET LOCAL row_security = off"))
+    result = await conn.execute(
+        text(
+            "UPDATE runs SET status = 'failed', finished_at = now(), error = :error "
+            "WHERE type IN ('attack', 'remediation') AND status IN ('queued', 'running') "
+            "  AND created_at < now() - CAST(:older_than AS interval)"
+        ),
+        {"error": error, "older_than": older_than},
+    )
+    return result.rowcount
 
 
 async def list_runs_page(
@@ -140,7 +175,7 @@ async def list_runs_page(
     ts, rid = after if after is not None else (None, None)
     result = await conn.execute(
         text(
-            "SELECT id, profile_id, type, status, engine_version, created_at, finished_at "
+            "SELECT id, profile_id, type, status, engine_version, created_at, finished_at, error "
             "FROM runs "
             "WHERE (CAST(:ts AS timestamptz) IS NULL "
             "       OR (created_at, id) < (CAST(:ts AS timestamptz), CAST(:rid AS uuid))) "
@@ -159,7 +194,7 @@ async def get_run(conn: AsyncConnection, run_id: UUID) -> RunRow | None:
     """Return the run, or None if absent or RLS-hidden (another user's run)."""
     result = await conn.execute(
         text(
-            "SELECT id, profile_id, type, status, engine_version, created_at, finished_at "
+            "SELECT id, profile_id, type, status, engine_version, created_at, finished_at, error "
             "FROM runs WHERE id = :id"
         ),
         {"id": run_id},
