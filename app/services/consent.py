@@ -67,9 +67,12 @@ class StalePolicyVersionError(Exception):
         super().__init__("policy_version is not the account's current_policy_version")
 
 
-async def require_consent(conn: AsyncConnection, purpose: Purpose) -> None:
-    """Block (raise) new processing unless the caller agreed to `purpose` under the current text."""
-    policy_version = await consents_repo.get_active_policy_version(conn, purpose)
+async def require_consent(conn: AsyncConnection, purpose: Purpose, *, hold: bool = False) -> None:
+    """Block (raise) new processing unless the caller agreed to `purpose` under the current text.
+
+    With `hold`, the answer stays true until `conn`'s transaction ends: a withdrawal waits for it.
+    """
+    policy_version = await consents_repo.get_active_policy_version(conn, purpose, hold=hold)
     if policy_version is None:
         raise ConsentRequiredError(purpose)
     if policy_version != get_consent_settings().current_policy_version:
@@ -128,8 +131,9 @@ async def grant_consent(
 async def revoke_consent(conn: AsyncConnection, user_id: UUID, purpose: Purpose) -> None:
     """Withdraw consent to `purpose`; idempotent. Stops processing, deletes no data (erasure does).
 
-    The gate reads this row at enqueue and again when the worker starts, so a revoke blocks new and
-    queued runs. A run already executing is not interrupted.
+    The gate reads this row at enqueue, when the worker starts, before every model call and when
+    results are saved (`services/live_run`). So a revoke blocks new and queued runs and stops a
+    running one: at most the model call in progress finishes, and nothing is saved.
     """
     policy_version = await consents_repo.revoke_active_consent(conn, user_id, purpose)
     if policy_version is not None:

@@ -9,6 +9,7 @@ consent is revoked between enqueue and execution degrades to the truthful fronti
 import os
 import uuid
 from collections.abc import AsyncIterator, Iterable, Iterator
+from typing import Any
 
 import pytest
 import pytest_asyncio
@@ -39,6 +40,7 @@ from app.services.geocoding import GeoResolution
 from app.services.inference import persist_attribute_guess
 from app.services.ingestion import ingest_and_persist
 from app.services.occupation import StringMatchJudge
+from app.services.retention import purge_expired_content
 from app.workers import remediation as remediation_module
 from app.workers.remediation import remediation_run
 
@@ -81,7 +83,7 @@ def _recovers(content: str) -> list[RawAttributeGuess]:
 class _FakeGatewayClient:
     """Recovers 'Seattle, WA' iff the pin survives; generalizes/decoys it away otherwise."""
 
-    def __init__(self) -> None: ...
+    def __init__(self, **_: Any) -> None: ...
 
     async def adversary_profile_all(
         self, *, content: str, temperature: float = 0.0
@@ -345,3 +347,40 @@ async def test_remediation_run_blocked_when_consent_revoked(
             )
         ).scalar_one()
     assert status == "failed" and count == 0  # terminal, no rows, does not raise
+
+
+@pytest.mark.usefixtures("patched_worker")
+async def test_no_rewrite_is_saved_of_a_post_purged_while_it_ran(
+    monkeypatch: pytest.MonkeyPatch, owner_engine: AsyncEngine, app_engine: AsyncEngine
+) -> None:
+    user_id, run_id, inference_id = await _seed(owner_engine, app_engine)
+
+    class _PurgedMeanwhile(_FakeGatewayClient):
+        async def judge_utility(
+            self, *, original: str, edited: str, attribute: str, criterion: str
+        ) -> UtilityVerdict:
+            async with owner_engine.begin() as conn:
+                await conn.execute(
+                    text("UPDATE items SET expires_at = now() WHERE owner_user_id = :u"),
+                    {"u": user_id},
+                )
+            await purge_expired_content(owner_engine)
+            return await super().judge_utility(
+                original=original, edited=edited, attribute=attribute, criterion=criterion
+            )
+
+    monkeypatch.setattr(remediation_module, "GatewayClient", _PurgedMeanwhile)
+
+    await remediation_run({}, str(run_id), str(user_id), str(inference_id), False)
+
+    async with owner_engine.connect() as conn:
+        rows = await conn.execute(
+            text(
+                "SELECT option_key, edited_text_ct, span_changes -> 0 ->> 'replacement', attempts "
+                "FROM remediations WHERE run_id = :r"
+            ),
+            {"r": run_id},
+        )
+        saved = {row[0]: tuple(row[1:]) for row in rows}
+    # The measured result stays, as it does when the purge comes after the run.
+    assert saved == {option: (None, None, 5) for option in ("minimal", "stronger", "remove")}

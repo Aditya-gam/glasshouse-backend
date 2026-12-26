@@ -14,6 +14,7 @@ import pytest
 import pytest_asyncio
 from alembic.config import Config
 from httpx import ASGITransport, AsyncClient
+from redis.exceptions import ConnectionError as RedisConnectionError
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from testcontainers.postgres import PostgresContainer
@@ -269,6 +270,58 @@ async def test_outdated_art9_consent_blocks_a_special_category_remediation(
     assert resp.status_code == 403
     assert resp.json()["type"].endswith("/consent-outdated")
     assert pool.jobs == []
+
+
+async def test_the_run_is_committed_before_its_job_is_queued(
+    client: AsyncClient,
+    owner_engine: AsyncEngine,
+    app_engine: AsyncEngine,
+    pool: _FakePool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A worker that takes the job at once would otherwise find no run and drop it for good."""
+    user = await _seed_user(owner_engine, consented=True)
+    inference_id = await _seed_inference_for(app_engine, user)
+    found: list[str | None] = []
+
+    async def look_up_the_run(function: str, run_id: str, *args: Any, **kwargs: Any) -> object:
+        async with owner_engine.connect() as conn:
+            row = await conn.execute(text("SELECT status FROM runs WHERE id = :r"), {"r": run_id})
+            found.append(row.scalar_one_or_none())
+        return object()
+
+    monkeypatch.setattr(pool, "enqueue_job", look_up_the_run)
+
+    for body in (
+        _ATTACK,
+        {"type": "remediation", "params": {"inference_id": str(inference_id)}},
+    ):
+        await client.post("/v1/runs", json=body, headers={"X-Dev-User-Id": str(user)})
+
+    assert found == ["queued", "queued"]
+
+
+async def test_an_unreachable_queue_leaves_no_run_so_a_retry_works(
+    client: AsyncClient, owner_engine: AsyncEngine, pool: _FakePool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    user = await _seed_user(owner_engine, consented=True)
+    headers = {"X-Dev-User-Id": str(user), "Idempotency-Key": "queue-down"}
+
+    async def refuse(*args: Any, **kwargs: Any) -> object:
+        raise RedisConnectionError("connection refused")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(pool, "enqueue_job", refuse)
+        refused = await client.post("/v1/runs", json=_ATTACK, headers=headers)
+    async with owner_engine.connect() as conn:
+        left = await conn.execute(
+            text("SELECT count(*) FROM runs WHERE idempotency_key = 'queue-down'")
+        )
+        assert left.scalar_one() == 0
+    retried = await client.post("/v1/runs", json=_ATTACK, headers=headers)
+
+    assert (refused.status_code, retried.status_code) == (503, 202)
+    assert len(pool.jobs) == 1
 
 
 async def test_idempotency_key_dedupes(

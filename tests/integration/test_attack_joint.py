@@ -18,17 +18,14 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from testcontainers.postgres import PostgresContainer
 
 from alembic import command
-from app.core.config import get_database_settings
+from app.core.config import get_consent_settings, get_database_settings
 from app.db.crypto import provision_user_dek
 from app.db.rls import set_rls_context
 from app.domain.output_schema import RawAttributeGuess, RawCandidate, RawEvidence
-from app.gateway.prompts import ENGINE_VERSION
 from app.ingestion.base import Method, ParsedTextRecord, Platform
-from app.repositories.profiles import get_or_create_self_profile
-from app.repositories.runs import insert_run_v2
 from app.retrieval.embedder import EMBEDDING_DIM
 from app.services.geocoding import GeoResolution
-from app.services.inference import execute_attack_run, run_text_attack
+from app.services.inference import run_text_attack
 from app.services.ingestion import ingest_and_persist
 
 _MASTER_KEY = "test-master-key-not-a-real-secret"
@@ -172,14 +169,24 @@ async def app_engine(attack_container: PostgresContainer) -> AsyncIterator[Async
     await engine.dispose()
 
 
-async def test_joint_attack_persists_canonical_inferences(
-    owner_engine: AsyncEngine, app_engine: AsyncEngine
-) -> None:
+async def _seed_user(owner_engine: AsyncEngine, *consents: str) -> uuid.UUID:
     async with owner_engine.begin() as conn:
         user_id: uuid.UUID = (
             await conn.execute(text("INSERT INTO users DEFAULT VALUES RETURNING id"))
         ).scalar_one()
         await provision_user_dek(conn, user_id, _MASTER_KEY)
+        for purpose in consents:
+            await conn.execute(
+                text("INSERT INTO consents (user_id, purpose, policy_version) VALUES (:u, :p, :v)"),
+                {"u": user_id, "p": purpose, "v": get_consent_settings().current_policy_version},
+            )
+    return user_id
+
+
+async def test_joint_attack_persists_canonical_inferences(
+    owner_engine: AsyncEngine, app_engine: AsyncEngine
+) -> None:
+    user_id = await _seed_user(owner_engine, "self_audit", "art9_inference")
 
     records = [
         ParsedTextRecord(text="My morning walk to Gas Works Park.", is_subject_authored=True)
@@ -200,17 +207,15 @@ async def test_joint_attack_persists_canonical_inferences(
             )
         ).scalar_one()
 
-    async with app_engine.connect() as conn, conn.begin():
-        await set_rls_context(conn, user_id)
-        run_id = await run_text_attack(
-            conn,
-            _FakeProfiler(str(item_id)),
-            _FakeEmbedder(),
-            _FakeDetector(),
-            _FakeGeocoder(),
-            owner_user_id=user_id,
-            master_key=_MASTER_KEY,
-        )
+    run_id = await run_text_attack(
+        app_engine,
+        _FakeProfiler(str(item_id)),
+        _FakeEmbedder(),
+        _FakeDetector(),
+        _FakeGeocoder(),
+        owner_user_id=user_id,
+        master_key=_MASTER_KEY,
+    )
 
     async with owner_engine.connect() as conn:
         statuses = {
@@ -291,12 +296,8 @@ async def test_joint_attack_persists_canonical_inferences(
 async def _seed_user_and_item(
     owner_engine: AsyncEngine, app_engine: AsyncEngine
 ) -> tuple[uuid.UUID, uuid.UUID]:
-    """Provision a user + DEK and persist one item; return (user_id, item_id)."""
-    async with owner_engine.begin() as conn:
-        user_id: uuid.UUID = (
-            await conn.execute(text("INSERT INTO users DEFAULT VALUES RETURNING id"))
-        ).scalar_one()
-        await provision_user_dek(conn, user_id, _MASTER_KEY)
+    """A user who agreed to the audit but not to Art. 9, and one item; return (user_id, item_id)."""
+    user_id = await _seed_user(owner_engine, "self_audit")
     records = [ParsedTextRecord(text="Another walk to Gas Works Park.", is_subject_authored=True)]
     async with app_engine.connect() as conn, conn.begin():
         await set_rls_context(conn, user_id)
@@ -322,18 +323,16 @@ async def test_self_consistency_persists_agreement_fraction(
     """N=3 with a split ensemble (2× Seattle, 1× Portland) → top-1 raw 2/3, runner-up 1/3."""
     user_id, item_id = await _seed_user_and_item(owner_engine, app_engine)
 
-    async with app_engine.connect() as conn, conn.begin():
-        await set_rls_context(conn, user_id)
-        run_id = await run_text_attack(
-            conn,
-            _SequenceProfiler(str(item_id)),
-            _FakeEmbedder(),
-            _FakeDetector(),
-            _FakeGeocoder(),
-            owner_user_id=user_id,
-            master_key=_MASTER_KEY,
-            n_runs=3,
-        )
+    run_id = await run_text_attack(
+        app_engine,
+        _SequenceProfiler(str(item_id)),
+        _FakeEmbedder(),
+        _FakeDetector(),
+        _FakeGeocoder(),
+        owner_user_id=user_id,
+        master_key=_MASTER_KEY,
+        n_runs=3,
+    )
 
     async with owner_engine.connect() as conn:
         candidates = (
@@ -358,23 +357,15 @@ async def test_birthplace_skipped_without_special_category_consent(
     """Art. 9 (birthplace) is inferred only with explicit special-category consent (M1.9)."""
     user_id, item_id = await _seed_user_and_item(owner_engine, app_engine)
 
-    async with app_engine.connect() as conn, conn.begin():
-        await set_rls_context(conn, user_id)
-        profile_id = await get_or_create_self_profile(conn, user_id)
-        run_id = await insert_run_v2(
-            conn, profile_id, run_type="attack", status="queued", engine_version=ENGINE_VERSION
-        )
-        await execute_attack_run(
-            conn,
-            run_id,
-            _FakeProfiler(str(item_id)),
-            _FakeEmbedder(),
-            _FakeDetector(),
-            _FakeGeocoder(),
-            owner_user_id=user_id,
-            master_key=_MASTER_KEY,
-            allow_special_category=False,
-        )
+    run_id = await run_text_attack(
+        app_engine,
+        _FakeProfiler(str(item_id)),
+        _FakeEmbedder(),
+        _FakeDetector(),
+        _FakeGeocoder(),
+        owner_user_id=user_id,
+        master_key=_MASTER_KEY,
+    )
 
     async with owner_engine.connect() as conn:
         attributes = {

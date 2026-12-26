@@ -1,6 +1,10 @@
 """Unit (M1.8b): occupation self-consistency via the semantic judge + the string fallback."""
 
+import pytest
+
 from app.domain.output_schema import AttributeGuess, Candidate, Confidence, FreeTextValue
+from app.gateway.client import CallFailedError
+from app.services.live_run import RunStoppedError
 from app.services.occupation import (
     GatewayOccupationJudge,
     StringMatchJudge,
@@ -37,7 +41,7 @@ class _FakeJudge:
 
 class _BrokenGateway:
     async def judge_same(self, a: str, b: str) -> bool:
-        raise RuntimeError("judge down")
+        raise CallFailedError("judge", 503)
 
 
 class _OkGateway:
@@ -70,6 +74,15 @@ async def test_string_judge_normalizes_case_and_whitespace() -> None:
 async def test_gateway_judge_delegates_to_the_slot() -> None:
     assert await GatewayOccupationJudge(_OkGateway(True)).equivalent("a", "b") is True
     assert await GatewayOccupationJudge(_OkGateway(False)).equivalent("a", "b") is False
+
+
+async def test_a_stopped_run_is_not_mistaken_for_a_broken_judge() -> None:
+    class _StoppedRun:
+        async def judge_same(self, a: str, b: str) -> bool:
+            raise RunStoppedError
+
+    with pytest.raises(RunStoppedError):
+        await GatewayOccupationJudge(_StoppedRun()).equivalent("nurse", "nurse")
 
 
 async def test_gateway_judge_falls_back_to_string_on_error() -> None:

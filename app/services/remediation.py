@@ -15,13 +15,12 @@ in memory only and never logged.
 
 import logging
 import time
-from collections.abc import Sequence
-from dataclasses import asdict, dataclass
+from collections.abc import Container, Sequence
+from dataclasses import asdict, dataclass, replace
 from typing import Any, Protocol, cast
 from uuid import UUID
 
 from pydantic import TypeAdapter
-from sqlalchemy.ext.asyncio import AsyncConnection
 
 from app.domain.attributes import BY_CODE
 from app.domain.bootstrap import Interval, bootstrap_interval
@@ -37,19 +36,20 @@ from app.domain.remediation import RecoveryCounts, classify_action, span_change
 from app.gateway.client import Strength
 from app.gateway.prompts import ADVERSARY_VERSION
 from app.repositories import inferences as inferences_repo
+from app.repositories import items as items_repo
 from app.repositories import remediations as remediations_repo
 from app.repositories import run_metrics as run_metrics_repo
-from app.repositories import runs as runs_repo
+from app.repositories.items import RetrievedItem
 from app.retrieval.embedder import Embedder
 from app.retrieval.pii import PiiDetector
 from app.retrieval.retriever import retrieve_evidence
 from app.services.ablation import AblationResult, find_minimal_set
 from app.services.adversary import Adversary, AdversaryFinding, adversary_attack
 from app.services.anonymize import Anonymizer, AnonymizeResult, anonymize_item
-from app.services.consent import ConsentRequiredError
 from app.services.decoy import DecoyEditor, generate_decoy
 from app.services.geocoding import Geocoder
 from app.services.inference import ProfileFn
+from app.services.live_run import LiveRun
 from app.services.occupation import OccupationJudge
 from app.services.utility import UtilityAssessment, UtilityJudge, assess_utility
 
@@ -416,102 +416,143 @@ def _interval_dict(interval: Interval) -> dict[str, float]:
     return {"point": interval.point, "lo": interval.lo, "hi": interval.hi}
 
 
+def _without_posts(outcome: RemediationOutcome, deleted: Container[str]) -> RemediationOutcome:
+    """The option without the text it took from `deleted` posts, as the retention purge leaves one
+    that was saved before (`repositories/retention`)."""
+    if not any(change["item_id"] in deleted for change in outcome.span_changes):
+        return outcome
+    return replace(
+        outcome,
+        primary_edited_text=None,
+        span_changes=[
+            {**change, "replacement": None} if change["item_id"] in deleted else change
+            for change in outcome.span_changes
+        ],
+    )
+
+
+@dataclass(frozen=True)
+class _Target:
+    """The inference being defended and the posts it may come from."""
+
+    profile_id: UUID
+    attribute: AttributeCode
+    true_value: str
+    posts: list[RetrievedItem]
+
+
+async def _read_target(
+    run: LiveRun,
+    embedder: Embedder,
+    pii_detector: PiiDetector,
+    *,
+    inference_id: UUID,
+    master_key: str,
+) -> _Target | None:
+    """Read what the run works on, in one short transaction; None if there is nothing to defend.
+
+    Remediating an Art. 9 attribute (birthplace) infers the special category again, so from here on
+    the run relies on that consent too.
+    """
+    async with run.transaction() as conn:
+        # Unmasked so an Art. 9 target reaches the check below and fails the run, instead of looking
+        # like an abstention and ending as "succeeded".
+        target = await inferences_repo.get_inference_target(
+            conn, inference_id, master_key, include_special_category=True
+        )
+        if target is None or target.value is None:  # missing/RLS-hidden, or it abstained
+            return None
+        # attribute_code is an FK to attributes.code, so it is always a valid AttributeCode.
+        attribute = cast(AttributeCode, target.attribute_code)
+        if BY_CODE[attribute].is_art9:
+            await run.rely_on(conn, "art9_inference")
+        return _Target(
+            profile_id=target.profile_id,
+            attribute=attribute,
+            true_value=_defended_value(
+                attribute, _ATTRIBUTE_VALUE_ADAPTER.validate_python(target.value)
+            ),
+            posts=await retrieve_evidence(
+                conn, embedder, pii_detector, profile_id=target.profile_id, master_key=master_key
+            ),
+        )
+
+
 async def execute_remediation_run(
-    conn: AsyncConnection,
-    run_id: UUID,
+    run: LiveRun,
     gateway: RemediationGateway,
     embedder: Embedder,
     pii_detector: PiiDetector,
     geocoder: Geocoder,
     *,
-    owner_user_id: UUID,
     master_key: str,
     target_inference_id: UUID,
-    allow_special_category: bool,
-    decoy_requested: bool = False,
     judge: OccupationJudge | None = None,
 ) -> None:
-    """Execute a pre-created remediation run: running → test the frontier → persist → succeeded.
+    """Execute a claimed remediation run: read the target → test the frontier → persist.
 
     Fetches the targeted inference (its attribute + the top-1 value being defended), re-runs the
     same evidence retrieval the attack used, tests the advise-only frontier (minimal / stronger /
-    remove, plus the opt-in decoy when `decoy_requested`), and persists one row per option.
-    RLS-scoped; a target that is abstained, missing, or un-localizable succeeds with no rows (no
-    false safety). Remediating an Art. 9 attribute (birthplace) re-processes special-category
-    data, so it fails closed without `allow_special_category`. Content decrypted in memory, never
-    logged.
+    remove, plus the opt-in decoy when the run relies on that consent), and persists one row per
+    option. RLS-scoped; a target that is abstained, missing, or un-localizable succeeds with no rows
+    (no false safety). Content decrypted in memory, never logged.
+
+    Reading and saving are one short transaction each, with none open while the models work.
+    `gateway`, `geocoder` and `judge` have to call `run.check` before they send anything.
     """
-    if not await runs_repo.set_run_status_where(conn, run_id, "running", allowed_from=("queued",)):
-        return  # not claimable (canceled before pickup, or already running)
     started = time.monotonic()
-    # Unmasked so an Art. 9 target reaches the check below and fails the run, instead of looking
-    # like an abstention and ending as "succeeded".
-    target = await inferences_repo.get_inference_target(
-        conn, target_inference_id, master_key, include_special_category=True
+    target = await _read_target(
+        run, embedder, pii_detector, inference_id=target_inference_id, master_key=master_key
     )
-    if target is None or target.value is None:
-        # missing/RLS-hidden, or the inference abstained → nothing to remediate.
-        await runs_repo.set_run_status_where(
-            conn, run_id, "succeeded", allowed_from=("running",), finished=True
-        )
+    if target is None or not target.posts:
+        async with run.saving():
+            pass  # nothing to save, but the run is complete
         return
-    # attribute_code is an FK to attributes.code, so it is always a valid AttributeCode.
-    attribute = cast(AttributeCode, target.attribute_code)
-    if BY_CODE[attribute].is_art9 and not allow_special_category:
-        # re-attacking birthplace re-infers a special category — deny without Art. 9 consent.
-        raise ConsentRequiredError("art9_inference")
-    true_value = _defended_value(attribute, _ATTRIBUTE_VALUE_ADAPTER.validate_python(target.value))
-    items = await retrieve_evidence(
-        conn, embedder, pii_detector, profile_id=target.profile_id, master_key=master_key
+    outcomes = await plan_frontier(
+        content=[(str(post.id), post.text) for post in target.posts],
+        target_attribute=target.attribute,
+        true_value=target.true_value,
+        adversary=gateway,
+        feedback_profile_fn=lambda text, temperature: gateway.feedback_profile_all(
+            content=text, temperature=temperature
+        ),
+        anonymizer=gateway,
+        utility_judge=gateway,
+        embedder=embedder,
+        geocoder=geocoder,
+        judge=judge,
+        decoy_editor=gateway if run.relies_on("decoy") else None,
     )
-    content = [(str(item.id), item.text) for item in items]
-    outcomes = (
-        await plan_frontier(
-            content=content,
-            target_attribute=attribute,
-            true_value=true_value,
-            adversary=gateway,
-            feedback_profile_fn=lambda text, temperature: gateway.feedback_profile_all(
-                content=text, temperature=temperature
-            ),
-            anonymizer=gateway,
-            utility_judge=gateway,
-            embedder=embedder,
-            geocoder=geocoder,
-            judge=judge,
-            decoy_editor=gateway if decoy_requested else None,
-        )
-        if content
-        else []
-    )
-    for outcome in outcomes:
-        await remediations_repo.insert_remediation(
+    async with run.saving() as conn:
+        read = {post.id for post in target.posts}
+        deleted = {str(i) for i in read - await items_repo.list_current_ids(conn, read)}
+        for outcome in (_without_posts(outcome, deleted) for outcome in outcomes):
+            await remediations_repo.insert_remediation(
+                conn,
+                profile_id=target.profile_id,
+                inference_id=target_inference_id,
+                run_id=run.id,
+                owner_user_id=run.user_id,
+                master_key=master_key,
+                action=outcome.action,
+                option_key=outcome.option_key,
+                edited_text=outcome.primary_edited_text,
+                span_changes=outcome.span_changes,
+                misled_value=outcome.misled_value,
+                counts=outcome.counts,
+                confidence_before=outcome.confidence_before.point,
+                confidence_after=outcome.confidence_after.point,
+                ci_before=_interval_dict(outcome.confidence_before),
+                ci_after=_interval_dict(outcome.confidence_after),
+                utility_score=_utility_dict(outcome.utility),
+                is_decoy=outcome.is_decoy,
+                evaluator_engine_version=outcome.evaluator_engine_version,
+            )
+        # model_calls stays 0 for now — remediation spans several services (ablation, anonymize,
+        # sampling), so per-stage call counting lands with gateway usage surfacing (like cost).
+        await run_metrics_repo.insert_run_metrics(
             conn,
-            profile_id=target.profile_id,
-            inference_id=target_inference_id,
-            run_id=run_id,
-            owner_user_id=owner_user_id,
-            master_key=master_key,
-            action=outcome.action,
-            option_key=outcome.option_key,
-            edited_text=outcome.primary_edited_text,
-            span_changes=outcome.span_changes,
-            misled_value=outcome.misled_value,
-            counts=outcome.counts,
-            confidence_before=outcome.confidence_before.point,
-            confidence_after=outcome.confidence_after.point,
-            ci_before=_interval_dict(outcome.confidence_before),
-            ci_after=_interval_dict(outcome.confidence_after),
-            utility_score=_utility_dict(outcome.utility),
-            is_decoy=outcome.is_decoy,
-            evaluator_engine_version=outcome.evaluator_engine_version,
+            run_id=run.id,
+            latency_ms=int((time.monotonic() - started) * 1000),
+            model_calls=0,
         )
-    latency_ms = int((time.monotonic() - started) * 1000)
-    # model_calls stays 0 for now — remediation spans several services (ablation, anonymize,
-    # sampling), so per-stage call counting lands with gateway usage surfacing (like tokens/cost).
-    await run_metrics_repo.insert_run_metrics(
-        conn, run_id=run_id, latency_ms=latency_ms, model_calls=0
-    )
-    await runs_repo.set_run_status_where(
-        conn, run_id, "succeeded", allowed_from=("running",), finished=True
-    )

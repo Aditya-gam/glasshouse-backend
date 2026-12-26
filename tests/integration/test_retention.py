@@ -23,7 +23,7 @@ from testcontainers.postgres import PostgresContainer
 
 from alembic import command
 from app.api.deps import get_app_engine
-from app.core.config import get_database_settings
+from app.core.config import get_consent_settings, get_database_settings
 from app.db.crypto import provision_user_dek
 from app.db.models import Base
 from app.db.rls import scoped_transaction
@@ -145,10 +145,11 @@ async def _seed_user(owner_engine: AsyncEngine) -> uuid.UUID:
         await provision_user_dek(conn, user_id, _MASTER_KEY)
         await conn.execute(
             text(
-                "INSERT INTO consents (user_id, purpose, policy_version) "
-                "VALUES (:u, 'art9_inference', 'v1')"  # so that the reads show explanations
+                "INSERT INTO consents (user_id, purpose, policy_version) VALUES "
+                "(:u, 'self_audit', :v), "
+                "(:u, 'art9_inference', :v)"  # so that the reads show explanations
             ),
-            {"u": user_id},
+            {"u": user_id, "v": get_consent_settings().current_policy_version},
         )
     return user_id
 
@@ -413,25 +414,25 @@ async def test_words_of_an_expired_post_are_readable_in_no_table(
     assert _OLD not in await _plaintext_everywhere(owner_engine)
 
 
-async def test_a_user_with_a_running_audit_is_purged_once_it_ends(
+async def test_a_user_whose_audit_is_being_saved_is_purged_afterwards(
     client: AsyncClient,
     owner_engine: AsyncEngine,
     app_engine: AsyncEngine,
     object_store: S3ObjectStore,
 ) -> None:
-    """The audit could otherwise save quotes from a post just after its copies were cleared."""
+    """The audit could otherwise add quotes from a post just after its copies were cleared."""
     audit = await _seed_audit(owner_engine, app_engine, object_store)
     await _expire(owner_engine, audit.user_id, _OLD)
 
-    async with owner_engine.begin() as running:  # an audit holds its run's row until it commits
-        await running.execute(
+    async with owner_engine.begin() as saving:  # an audit locks its run's row first
+        await saving.execute(
             text("SELECT 1 FROM runs WHERE id = :id FOR UPDATE"), {"id": audit.run_id}
         )
         await purge_worker.purge_expired({})
-        while_running = await _stored_about(owner_engine, audit)
+        while_saving = await _stored_about(owner_engine, audit)
     await purge_worker.purge_expired({})
 
-    assert _OLD in str(while_running)
+    assert _OLD in str(while_saving)
     assert _OLD not in str(await _stored_about(owner_engine, audit))
 
 
@@ -495,16 +496,16 @@ async def test_an_audit_with_no_posts_left_keeps_the_findings(
         await _expire(owner_engine, audit.user_id, words)
     await purge_worker.purge_expired({})
 
+    run_id = await run_text_attack(
+        app_engine,
+        _UnusedModel(),
+        _FakeEmbedder(),
+        _UnusedModel(),
+        _UnusedModel(),
+        owner_user_id=audit.user_id,
+        master_key=_MASTER_KEY,
+    )
     async with scoped_transaction(app_engine, audit.user_id) as conn:
-        run_id = await run_text_attack(
-            conn,
-            _UnusedModel(),
-            _FakeEmbedder(),
-            _UnusedModel(),
-            _UnusedModel(),
-            owner_user_id=audit.user_id,
-            master_key=_MASTER_KEY,
-        )
         run = await get_run(conn, run_id)
     cards = (await client.get("/v1/inferences", headers=_as(audit.user_id))).json()
 

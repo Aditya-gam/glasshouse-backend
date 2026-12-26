@@ -2,7 +2,7 @@
 
 `arq app.workers.queue.WorkerSettings` (CLAUDE.md) runs the stage workers over Redis. Enqueue is
 idempotent via the arq `_job_id` (set to the run id); status transitions + retries-with-backoff are
-arq's, the dead-letter is its terminal-failure list. The two scheduled jobs run once per due time
+arq's, the dead-letter is its terminal-failure list. The scheduled jobs run once per due time
 however many workers there are.
 """
 
@@ -23,6 +23,7 @@ from app.workers.ingestion import (
     ingestion_run,
     staging_sweep,
 )
+from app.workers.model_job import abandoned_run_sweep
 from app.workers.purge import purge_expired
 from app.workers.remediation import REMEDIATION_TIMEOUT_SECONDS, remediation_run
 
@@ -52,7 +53,11 @@ class WorkerSettings:
         func(export_run, timeout=EXPORT_TIMEOUT_SECONDS),
     ]
     on_startup = _startup
-    cron_jobs = [cron(staging_sweep, minute=17), cron(purge_expired, minute=47)]  # hourly
+    cron_jobs = [  # hourly
+        cron(staging_sweep, minute=17),
+        cron(abandoned_run_sweep, minute=32),
+        cron(purge_expired, minute=47),
+    ]
     redis_settings = _redis_settings()
     max_tries = 3  # retries-with-backoff, then dead-letter (run-lifecycle.md)
     # Nobody reads results, and a kept one could outlive the account it is about. arq also ignores a

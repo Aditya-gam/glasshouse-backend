@@ -3,14 +3,19 @@
 Drives the worker task with the real Alembic schema and monkeypatched dependencies (no model, no
 Redis): the happy path succeeds, a revoked consent marks the run failed without raising, and a
 gateway failure marks it failed and raises `JobFailed` without the original error.
+
+The tests of a run stopped midway use the real gateway client in front of a stand-in proxy, to count
+what is really sent.
 """
 
+import asyncio
 import os
 import uuid
-from collections.abc import AsyncIterator, Iterable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator
 from decimal import Decimal
-from typing import Any
+from typing import Any, cast
 
+import httpx
 import pytest
 import pytest_asyncio
 from alembic.config import Config
@@ -19,10 +24,17 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from testcontainers.postgres import PostgresContainer
 
 from alembic import command
-from app.core.config import get_consent_settings, get_database_settings
+from app.api.v1.runs import cancel_run
+from app.core.config import GatewaySettings, get_consent_settings, get_database_settings
 from app.db.crypto import provision_user_dek
-from app.db.rls import set_rls_context
-from app.domain.output_schema import RawAttributeGuess, RawCandidate
+from app.db.rls import scoped_transaction, set_rls_context
+from app.domain.output_schema import (
+    RawAttributeGuess,
+    RawCandidate,
+    RawEvidence,
+    RawProfilerOutput,
+)
+from app.gateway.client import GatewayClient
 from app.gateway.prompts import ENGINE_VERSION
 from app.ingestion.base import Method, ParsedTextRecord, Platform
 from app.repositories import calibration as calibration_repo
@@ -30,11 +42,16 @@ from app.repositories import runs as runs_repo
 from app.repositories.profiles import get_or_create_self_profile
 from app.repositories.runs import insert_run_v2
 from app.retrieval.embedder import EMBEDDING_DIM
+from app.services.consent import Purpose, revoke_consent
+from app.services.erasure import erase_user
 from app.services.geocoding import GeoResolution
-from app.services.inference import execute_attack_run
 from app.services.ingestion import ingest_and_persist
+from app.services.live_run import claim_run
 from app.services.occupation import StringMatchJudge
+from app.services.retention import purge_expired_content
+from app.storage.s3 import S3ObjectStore
 from app.workers import attack as attack_module
+from app.workers import model_job
 from app.workers.attack import attack_run
 from app.workers.errors import JobFailed
 
@@ -62,7 +79,7 @@ class _FakeGeocoder:
 
 
 class _FakeGatewayClient:
-    def __init__(self) -> None: ...
+    def __init__(self, **_: Any) -> None: ...
 
     async def profile_all(
         self, *, content: str, temperature: float = 0.0
@@ -78,7 +95,7 @@ class _FakeGatewayClient:
 
 
 class _FailingGatewayClient:
-    def __init__(self) -> None: ...
+    def __init__(self, **_: Any) -> None: ...
 
     async def profile_all(
         self, *, content: str, temperature: float = 0.0
@@ -189,6 +206,14 @@ async def _run_status(owner_engine: AsyncEngine, run_id: uuid.UUID) -> str:
     return status
 
 
+async def _run_error(owner_engine: AsyncEngine, run_id: uuid.UUID) -> str | None:
+    async with owner_engine.connect() as conn:
+        error: str | None = (
+            await conn.execute(text("SELECT error FROM runs WHERE id = :r"), {"r": run_id})
+        ).scalar_one()
+    return error
+
+
 @pytest.mark.usefixtures("patched_worker")
 async def test_attack_run_executes_and_succeeds(
     monkeypatch: pytest.MonkeyPatch, owner_engine: AsyncEngine, app_engine: AsyncEngine
@@ -282,13 +307,14 @@ async def test_attack_fails_closed_when_calibration_missing(
 @pytest.mark.parametrize(
     "consent",
     [{"consented": False}, {"consented": True, "policy_version": "an-earlier-text"}],
-    ids=["revoked", "outdated"],
+    ids=["consent_missing", "consent_outdated"],
 )
 async def test_attack_run_blocked_without_current_consent(
     monkeypatch: pytest.MonkeyPatch,
     owner_engine: AsyncEngine,
     app_engine: AsyncEngine,
     consent: dict[str, Any],
+    request: pytest.FixtureRequest,
 ) -> None:
     monkeypatch.setattr(attack_module, "GatewayClient", _FakeGatewayClient)
     user_id, run_id = await _seed(owner_engine, app_engine, **consent)
@@ -296,6 +322,7 @@ async def test_attack_run_blocked_without_current_consent(
     await attack_run({}, str(run_id), str(user_id))  # no consent → terminal, does not raise
 
     assert await _run_status(owner_engine, run_id) == "failed"
+    assert await _run_error(owner_engine, run_id) == request.node.callspec.id
 
 
 @pytest.mark.usefixtures("patched_worker")
@@ -352,38 +379,6 @@ async def test_cancel_does_not_clobber_a_succeeded_run(
 
 
 @pytest.mark.usefixtures("patched_worker")
-async def test_execute_attack_run_skips_a_non_queued_run(
-    owner_engine: AsyncEngine, app_engine: AsyncEngine
-) -> None:
-    """The claim (queued→running) fails on a non-queued run → nothing runs or persists."""
-    user_id, run_id = await _seed(owner_engine, app_engine, consented=True)
-    async with owner_engine.begin() as conn:
-        await conn.execute(text("UPDATE runs SET status = 'canceled' WHERE id = :r"), {"r": run_id})
-
-    async with app_engine.connect() as conn, conn.begin():
-        await set_rls_context(conn, user_id)
-        await execute_attack_run(
-            conn,
-            run_id,
-            _FakeGatewayClient(),
-            _FakeEmbedder(),
-            _FakeDetector(),
-            _FakeGeocoder(),
-            owner_user_id=user_id,
-            master_key=_MASTER_KEY,
-            allow_special_category=True,
-        )
-
-    async with owner_engine.connect() as conn:
-        inferences = (
-            await conn.execute(
-                text("SELECT count(*) FROM inferences WHERE run_id = :r"), {"r": run_id}
-            )
-        ).scalar_one()
-    assert await _run_status(owner_engine, run_id) == "canceled" and inferences == 0
-
-
-@pytest.mark.usefixtures("patched_worker")
 async def test_attack_run_is_a_noop_for_a_missing_run(
     monkeypatch: pytest.MonkeyPatch, owner_engine: AsyncEngine, app_engine: AsyncEngine
 ) -> None:
@@ -391,3 +386,227 @@ async def test_attack_run_is_a_noop_for_a_missing_run(
     user_id, _ = await _seed(owner_engine, app_engine, consented=True)
 
     await attack_run({}, str(uuid.uuid4()), str(user_id))  # unknown run → guard returns, no error
+
+
+class _Proxy:
+    """Answers the real gateway client in place of LiteLLM. `meanwhile` happens during the first
+    call: after the request was sent, before its answer arrives."""
+
+    def __init__(
+        self,
+        meanwhile: Callable[[], Awaitable[None]],
+        *,
+        status: int = 200,
+        evidence: list[RawEvidence] | None = None,
+    ) -> None:
+        self._meanwhile = meanwhile
+        self._status = status
+        self._evidence = evidence or []
+        self.requests = 0
+
+    async def _respond(self, request: httpx.Request) -> httpx.Response:
+        self.requests += 1
+        if self.requests == 1:
+            await self._meanwhile()
+        if self._status != 200:
+            return httpx.Response(self._status)
+        seattle = RawCandidate(
+            value_text="Seattle, WA", self_confidence=0.8, evidence=self._evidence
+        )
+        answer = RawProfilerOutput(
+            guesses=[
+                RawAttributeGuess(
+                    attribute="location",
+                    status="inferred",
+                    candidates=[seattle],
+                    reasoning="They walk in Seattle.",
+                )
+            ]
+        )
+        message = {"role": "assistant", "content": answer.model_dump_json()}
+        choice = {"index": 0, "finish_reason": "stop", "message": message}
+        body = {"id": "1", "object": "chat.completion", "created": 0, "model": "m"}
+        return httpx.Response(200, json={**body, "choices": [choice]})
+
+    def client(self, *, before_request: Callable[[], Awaitable[None]]) -> GatewayClient:
+        gateway = GatewayClient(
+            GatewaySettings(gateway_profile="local"), before_request=before_request
+        )
+        gateway._client = gateway._client.with_options(
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(self._respond))
+        )
+        return gateway
+
+
+async def _consent_to_art9(owner_engine: AsyncEngine, user_id: uuid.UUID) -> None:
+    async with owner_engine.begin() as conn:
+        await conn.execute(
+            text(
+                "INSERT INTO consents (user_id, purpose, special_category, policy_version) "
+                "VALUES (:u, 'art9_inference', true, :v)"
+            ),
+            {"u": user_id, "v": _POLICY_VERSION},
+        )
+
+
+@pytest.mark.usefixtures("patched_worker")
+@pytest.mark.parametrize("answer_status", [200, 500], ids=["answered", "retryable-error"])
+@pytest.mark.parametrize(
+    ("event", "ends_as"),
+    [
+        ("withdraw self_audit", ("failed", "consent_missing")),
+        ("withdraw art9_inference", ("failed", "consent_missing")),
+        ("cancel", ("canceled", None)),
+        ("delete the account", None),
+    ],
+)
+async def test_a_running_audit_stops_at_the_next_request_and_saves_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+    owner_engine: AsyncEngine,
+    app_engine: AsyncEngine,
+    object_store: S3ObjectStore,
+    event: str,
+    ends_as: tuple[str, str | None] | None,
+    answer_status: int,
+) -> None:
+    """Also when the call under way fails: the client library would send the same text again."""
+    user_id, run_id = await _seed(owner_engine, app_engine, consented=True)
+    await _consent_to_art9(owner_engine, user_id)
+    seen: list[str] = []
+
+    async def meanwhile() -> None:
+        seen.append(await _run_status(owner_engine, run_id))
+        async with asyncio.timeout(5):  # none of these may wait for the job
+            if event == "delete the account":
+                await erase_user(owner_engine, object_store, user_id)
+                return
+            async with scoped_transaction(app_engine, user_id) as conn:
+                if event == "cancel":
+                    await cancel_run(run_id, conn)
+                else:
+                    purpose = cast(Purpose, event.removeprefix("withdraw "))
+                    await revoke_consent(conn, user_id, purpose)
+        seen.append("done")
+
+    proxy = _Proxy(meanwhile, status=answer_status)
+    monkeypatch.setattr(attack_module, "GatewayClient", proxy.client)
+
+    await attack_run({}, str(run_id), str(user_id))
+
+    assert seen[0] == "running"  # visible to everyone while the model works
+    assert proxy.requests == 1
+    async with owner_engine.connect() as conn:
+        run = (
+            await conn.execute(text("SELECT status, error FROM runs WHERE id = :r"), {"r": run_id})
+        ).one_or_none()
+        saved = await conn.execute(
+            text(
+                "SELECT (SELECT count(*) FROM inferences WHERE run_id = :r) "
+                "+ (SELECT count(*) FROM run_metrics WHERE run_id = :r)"
+            ),
+            {"r": run_id},
+        )
+        assert saved.scalar_one() == 0
+    assert (None if run is None else tuple(run)) == ends_as
+
+
+async def test_a_withdrawal_waits_for_results_that_are_being_saved(
+    owner_engine: AsyncEngine, app_engine: AsyncEngine
+) -> None:
+    """So nothing is saved after the user was told that the consent is withdrawn."""
+    user_id, run_id = await _seed(owner_engine, app_engine, consented=True)
+    run = await claim_run(app_engine, run_id, user_id)
+    assert run is not None
+
+    async def withdraw() -> None:
+        async with scoped_transaction(app_engine, user_id) as conn:
+            await revoke_consent(conn, user_id, "self_audit")
+
+    async with run.saving():
+        withdrawal = asyncio.create_task(withdraw())
+        await asyncio.wait([withdrawal], timeout=0.5)
+        assert not withdrawal.done()
+    await withdrawal
+
+    assert await _run_status(owner_engine, run_id) == "succeeded"
+
+
+@pytest.mark.usefixtures("patched_worker")
+async def test_an_audit_saves_no_text_of_a_post_purged_while_it_ran(
+    monkeypatch: pytest.MonkeyPatch, owner_engine: AsyncEngine, app_engine: AsyncEngine
+) -> None:
+    user_id, run_id = await _seed(owner_engine, app_engine, consented=True)
+    await _consent_to_art9(owner_engine, user_id)  # without it no explanation is saved anyway
+    async with scoped_transaction(app_engine, user_id) as conn:
+        await ingest_and_persist(
+            conn,
+            _FakeEmbedder(),
+            _FakeAdapter([ParsedTextRecord(text="Coffee by the lake.", is_subject_authored=True)]),
+            owner_user_id=user_id,
+            master_key=_MASTER_KEY,
+        )
+        rows = await conn.execute(
+            text("SELECT decrypt_field(:u, text_ct, :mk), id FROM items"),
+            {"u": user_id, "mk": _MASTER_KEY},
+        )
+        posts: dict[str, uuid.UUID] = {row[0]: row[1] for row in rows}
+    purged, kept = posts["A PST morning walk in Seattle."], posts["Coffee by the lake."]
+
+    async def purge_one() -> None:
+        async with owner_engine.begin() as conn:
+            await conn.execute(
+                text("UPDATE items SET expires_at = now() WHERE id = :id"), {"id": purged}
+            )
+        assert await purge_expired_content(owner_engine) == 1  # not held up by the audit
+
+    proxy = _Proxy(
+        purge_one,
+        evidence=[
+            RawEvidence(ref_id=str(purged), quote="walk in Seattle", rationale="the city"),
+            RawEvidence(ref_id=str(kept), quote="by the lake", rationale="as in the other post"),
+        ],
+    )
+    monkeypatch.setattr(attack_module, "GatewayClient", proxy.client)
+
+    await attack_run({}, str(run_id), str(user_id))
+
+    assert await _run_status(owner_engine, run_id) == "succeeded"  # the paid result is kept
+    async with owner_engine.connect() as conn:
+        rows = await conn.execute(
+            text(
+                "SELECT c.value ->> 'city', e.ref_id, e.span ->> 'quote', e.rationale_ct, "
+                "  i.reasoning_ct FROM inferences i "
+                "JOIN inference_candidates c ON c.inference_id = i.id "
+                "JOIN inference_evidence e ON e.candidate_id = c.id WHERE i.run_id = :r"
+            ),
+            {"r": run_id},
+        )
+        assert [tuple(row) for row in rows] == [("Seattle", kept, "by the lake", None, None)]
+
+
+@pytest.mark.usefixtures("patched_worker")
+async def test_a_run_whose_worker_died_is_closed_without_paying_again(
+    monkeypatch: pytest.MonkeyPatch, owner_engine: AsyncEngine, app_engine: AsyncEngine
+) -> None:
+    monkeypatch.setattr(attack_module, "GatewayClient", _FailingGatewayClient)  # must not be used
+    monkeypatch.setattr(model_job, "owner_engine", owner_engine)
+    user_id, rerun = await _seed(owner_engine, app_engine, consented=True)
+    _, lost = await _seed(owner_engine, app_engine, consented=True)
+    _, recent = await _seed(owner_engine, app_engine, consented=True)
+    async with owner_engine.begin() as conn:
+        await conn.execute(
+            text("UPDATE runs SET status = 'running' WHERE id = ANY(:ids)"),
+            {"ids": [rerun, lost, recent]},
+        )
+        await conn.execute(
+            text("UPDATE runs SET created_at = now() - interval '7 hours' WHERE id = :r"),
+            {"r": lost},
+        )
+
+    await attack_run({}, str(rerun), str(user_id))  # the queue runs a dead worker's job again
+    await model_job.abandoned_run_sweep({})  # and this covers a job it lost
+
+    for run_id in (rerun, lost):
+        assert await _run_status(owner_engine, run_id) == "failed"
+        assert await _run_error(owner_engine, run_id) == "interrupted"
+    assert await _run_status(owner_engine, recent) == "running"

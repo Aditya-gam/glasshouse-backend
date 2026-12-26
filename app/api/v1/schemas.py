@@ -80,7 +80,12 @@ class RunAccepted(ApiModel):
 
 
 class RunStatus(ApiModel):
-    """Poll response for a run. `type` ∈ attack | eval | remediation | ingestion | export."""
+    """Poll response for a run. `type` ∈ attack | eval | remediation | ingestion | export.
+
+    `error` is a code that says why a run `failed`, or null where the user can't act on the reason:
+    `consent_missing` (a consent it relied on was withdrawn), `consent_outdated` (the policy text
+    changed) or `interrupted` (the worker stopped; start a new run). Treat an unknown code as null.
+    """
 
     id: UUID
     type: str

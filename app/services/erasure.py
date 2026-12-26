@@ -8,11 +8,12 @@ database: it holds the wrapped DEK too, until it expires. If the objects can't b
 is committed and a retry starts over.
 
 Work in flight. Every lock is held before anything is deleted:
-  - An attack or remediation keeps one transaction, and its run's row lock, for the whole job.
-    Erasure waits for it up to `_LOCK_WAIT_MS`, then gives up with nothing deleted
-    (`ErasureBusyError`).
-  - A job that works between transactions is not waited for, and can't save what it worked out: the
-    run, profile and user its rows refer to are gone. A queued job finds no run and does nothing.
+  - A job is waited for only while it saves, up to `_LOCK_WAIT_MS`; then erasure gives up with
+    nothing deleted (`ErasureBusyError`). A large import can take that long, because it embeds and
+    stores all its posts in one transaction, and so can a slow upload to the object store.
+  - Between its transactions a job is not waited for, and can't save what it worked out: the run,
+    profile and user its rows refer to are gone. An audit or edit test finds that out before its
+    next model call and sends nothing more. A queued job finds no run and does nothing.
   - An object being stored finishes first and is deleted with the rest. A later one finds no DEK and
     fails before anything is stored.
 Nothing can recreate the data: every owned row needs the `users` row, only Clerk's `user.created`
@@ -37,7 +38,7 @@ _LOCK_SQLSTATES = frozenset({"55P03", "40P01"})  # lock_not_available (timed out
 
 
 class ErasureBusyError(Exception):
-    """A job or upload of this user is still running; nothing was committed. Mapped to 503."""
+    """A job or upload of this user is still saving; nothing was committed. Mapped to 503."""
 
     def __init__(self) -> None:
         super().__init__("a job is still using this account's data; try again when it has finished")

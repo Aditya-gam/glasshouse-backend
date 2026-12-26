@@ -2,20 +2,21 @@
 
 The joint pass: the Retriever's evidence set → an N-run Profiler ensemble inferring all 8 attributes
 → the normalizer → self-consistency clustering → persisted canonical inferences + `run_metrics`.
-`create_run` (the endpoint) enqueues a queued run; the arq worker then calls `execute_attack_run`.
-Content is decrypted in memory only and never logged.
+`create_run` (the endpoint) enqueues a queued run; the arq worker then claims it and calls
+`execute_attack_run`. Content is decrypted in memory only and never logged.
 """
 
 import time
 from collections import defaultdict
-from collections.abc import Awaitable, Callable, Container, Mapping
+from collections.abc import Awaitable, Callable, Container, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 from uuid import UUID
 
-from sqlalchemy.ext.asyncio import AsyncConnection
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from app.core.config import get_attack_settings
+from app.db.rls import scoped_transaction
 from app.domain.attributes import BY_CODE
 from app.domain.calibration import bucket_edge
 from app.domain.consistency import aggregate
@@ -25,13 +26,16 @@ from app.gateway.client import Profiler
 from app.gateway.prompts import ENGINE_VERSION, build_user_prompt
 from app.repositories import calibration as calibration_repo
 from app.repositories import inferences as inferences_repo
+from app.repositories import items as items_repo
 from app.repositories import profiles as profiles_repo
 from app.repositories import run_metrics as run_metrics_repo
 from app.repositories import runs as runs_repo
+from app.repositories.items import RetrievedItem
 from app.retrieval.embedder import Embedder
 from app.retrieval.pii import PiiDetector
 from app.retrieval.retriever import retrieve_evidence
 from app.services.geocoding import Geocoder, enrich_geo
+from app.services.live_run import LiveRun, RunStoppedError, claim_run
 from app.services.occupation import OccupationJudge, StringMatchJudge, aggregate_occupation
 
 # --- M1.7 joint attack -----------------------------------------------------------------------
@@ -135,22 +139,47 @@ async def infer_profile(
     temperature: float | None = None,
     judge: OccupationJudge | None = None,
 ) -> ProfileInference:
-    """The shared attack core: retrieve one profile's evidence → N-run Profiler ensemble →
-    normalize → geocode → cluster by meaning → per-attribute consensus guesses (no persistence).
+    """Retrieve one profile's evidence and infer from it, on one connection (the eval service).
 
-    Called by both the attack worker (`execute_attack_run`) and the eval service (M2.2), so the
+    `execute_attack_run` does the same two steps, but not in one transaction.
+    """
+    evidence = await retrieve_evidence(
+        conn, embedder, pii_detector, profile_id=profile_id, master_key=master_key
+    )
+    return await infer_from_evidence(
+        evidence,
+        gateway,
+        geocoder,
+        allow_special_category=allow_special_category,
+        n_runs=n_runs,
+        temperature=temperature,
+        judge=judge,
+    )
+
+
+async def infer_from_evidence(
+    evidence: Sequence[RetrievedItem],
+    gateway: Profiler,
+    geocoder: Geocoder,
+    *,
+    allow_special_category: bool,
+    n_runs: int | None = None,
+    temperature: float | None = None,
+    judge: OccupationJudge | None = None,
+) -> ProfileInference:
+    """The shared attack core: N-run Profiler ensemble over the evidence → normalize → geocode →
+    cluster by meaning → per-attribute consensus guesses (no database).
+
+    Used by both the attack worker (`execute_attack_run`) and the eval service (M2.2), so the
     engine measured on the benchmark is byte-for-byte the engine run on users (one code path).
-    Art. 9 attributes (birthplace) are produced only with `allow_special_category`. RLS-scoped;
-    content decrypted in memory, never logged.
+    Art. 9 attributes (birthplace) are produced only with `allow_special_category`. Content is held
+    in memory, never logged.
 
     A profile without posts gets no guesses at all, not eight abstentions: once retention has
     deleted the posts, those would replace the kept findings as the newest result on the dashboard.
     """
     occupation_judge = judge or StringMatchJudge()
     runs, temp = resolve_ensemble(n_runs, temperature)
-    evidence = await retrieve_evidence(
-        conn, embedder, pii_detector, profile_id=profile_id, master_key=master_key
-    )
     if not evidence:
         return ProfileInference(guesses=[], item_texts={}, model_calls=0)
     content = build_user_prompt([(str(item.id), item.text) for item in evidence])
@@ -272,69 +301,75 @@ async def persist_attribute_guess(
 
 
 async def execute_attack_run(
-    conn: AsyncConnection,
-    run_id: UUID,
+    run: LiveRun,
     gateway: Profiler,
     embedder: Embedder,
     pii_detector: PiiDetector,
     geocoder: Geocoder,
     *,
-    owner_user_id: UUID,
     master_key: str,
-    allow_special_category: bool,
     n_runs: int | None = None,
     temperature: float | None = None,
     judge: OccupationJudge | None = None,
 ) -> None:
-    """Execute a pre-created run (M1.9 worker core): running → `infer_profile` → persist the
-    consensus + run_metrics → succeeded.
+    """Execute a claimed run (M1.9 worker core): read the evidence → `infer_from_evidence` →
+    persist the consensus + run_metrics and complete the run.
+
+    Reading and saving are one short transaction each, with none open while the model works.
+    `gateway`, `geocoder` and `judge` have to call `run.check` before they send anything.
 
     Art. 9 attributes (birthplace) are inferred only with explicit special-category consent
     (services-consent.md). RLS-scoped; content decrypted in memory, never logged.
     """
-    if not await runs_repo.set_run_status_where(conn, run_id, "running", allowed_from=("queued",)):
-        return  # not claimable (canceled before pickup, or already running) — do nothing
     started = time.monotonic()
-    run = await runs_repo.get_run(conn, run_id)
-    if run is None:  # claimed above, so only RLS mid-flight revocation can land here
-        return
-    # the run's own profile — not the self profile — so eval runs on benchmark profiles work too.
-    result = await infer_profile(
-        conn,
-        run.profile_id,
+    async with run.transaction() as conn:
+        row = await runs_repo.get_run(conn, run.id)
+        if row is None:
+            raise RunStoppedError
+        # the run's own profile — not the self profile — so eval runs on benchmark profiles work.
+        profile_id = row.profile_id
+        evidence = await retrieve_evidence(
+            conn, embedder, pii_detector, profile_id=profile_id, master_key=master_key
+        )
+    result = await infer_from_evidence(
+        evidence,
         gateway,
-        embedder,
-        pii_detector,
         geocoder,
-        master_key=master_key,
-        allow_special_category=allow_special_category,
+        allow_special_category=run.relies_on("art9_inference"),
         n_runs=n_runs,
         temperature=temperature,
         judge=judge,
     )
-    for guess in result.guesses:
-        await persist_attribute_guess(
+    async with run.saving() as conn:
+        guesses, item_texts = result.guesses, result.item_texts
+        current = await items_repo.list_current_ids(conn, item_texts)
+        if len(current) < len(item_texts):
+            # Posts were deleted while the model worked. Save what the purge leaves of a finished
+            # audit: the findings, but no quote from those posts, and no explanation at all, since
+            # any may quote them (`repositories/retention`).
+            guesses = [_without_explanations(guess) for guess in guesses]
+            item_texts = {item_id: item_texts[item_id] for item_id in current}
+        for guess in guesses:
+            await persist_attribute_guess(
+                conn,
+                guess,
+                item_texts=item_texts,
+                owner_user_id=run.user_id,
+                profile_id=profile_id,
+                run_id=run.id,
+                master_key=master_key,
+                calibrate=True,  # user attack → score each guess through the Job-1 calibration map
+            )
+        await run_metrics_repo.insert_run_metrics(
             conn,
-            guess,
-            item_texts=result.item_texts,
-            owner_user_id=owner_user_id,
-            profile_id=run.profile_id,
-            run_id=run_id,
-            master_key=master_key,
-            calibrate=True,  # user attack → score each guess through the Job-1 calibration map
+            run_id=run.id,
+            latency_ms=int((time.monotonic() - started) * 1000),
+            model_calls=result.model_calls,
         )
-    latency_ms = int((time.monotonic() - started) * 1000)
-    await run_metrics_repo.insert_run_metrics(
-        conn, run_id=run_id, latency_ms=latency_ms, model_calls=result.model_calls
-    )
-    # succeeded only from running — a cancel that landed mid-run keeps the run canceled.
-    await runs_repo.set_run_status_where(
-        conn, run_id, "succeeded", allowed_from=("running",), finished=True
-    )
 
 
 async def run_text_attack(
-    conn: AsyncConnection,
+    engine: AsyncEngine,
     gateway: Profiler,
     embedder: Embedder,
     pii_detector: PiiDetector,
@@ -346,23 +381,24 @@ async def run_text_attack(
     temperature: float | None = None,
     judge: OccupationJudge | None = None,
 ) -> UUID:
-    """Create a run and execute it inline — the direct entry (tests); the worker uses the two
-    steps separately (`create_run` enqueues, then `execute_attack_run` runs). RLS-scoped.
+    """Create a run and execute it inline — the direct entry (tests); the worker uses the steps
+    separately (`create_run` enqueues, then the job claims and executes). Consent-gated.
     """
-    profile_id = await profiles_repo.get_or_create_self_profile(conn, owner_user_id)
-    run_id = await runs_repo.insert_run_v2(
-        conn, profile_id, run_type="attack", status="queued", engine_version=ENGINE_VERSION
-    )
+    async with scoped_transaction(engine, owner_user_id) as conn:
+        profile_id = await profiles_repo.get_or_create_self_profile(conn, owner_user_id)
+        run_id = await runs_repo.insert_run_v2(
+            conn, profile_id, run_type="attack", status="queued", engine_version=ENGINE_VERSION
+        )
+    run = await claim_run(engine, run_id, owner_user_id, optional=("art9_inference",))
+    if run is None:
+        raise RunStoppedError
     await execute_attack_run(
-        conn,
-        run_id,
+        run,
         gateway,
         embedder,
         pii_detector,
         geocoder,
-        owner_user_id=owner_user_id,
         master_key=master_key,
-        allow_special_category=True,
         n_runs=n_runs,
         temperature=temperature,
         judge=judge,

@@ -10,6 +10,11 @@ The user's own words live in more places than `items`. This module is the list o
                                      suggested rewrites, mostly the original text
   - `export_bundles`                 a finished export holds a copy of everything above
   - an export still being built      holds the same copy, in the worker's memory
+  - a running audit or edit test     holds the posts it read, in the worker's memory
+
+The purge can't reach a worker's memory. It makes an export start over (`_RESTART_EXPORTS`); an
+audit or edit test looks for the posts again when it saves, and leaves out the text of missing ones.
+Until it ends, at most two hours later, it goes on sending the posts it read to the model.
 
 What stays is the finding: its values, reliability, scores, the user's answers, and which post each
 piece of evidence pointed to. A new column that can hold the user's words has to be added here.
@@ -119,8 +124,8 @@ async def list_users_with_expired_content(conn: AsyncConnection) -> list[UUID]:
 async def delete_expired_content(conn: AsyncConnection, user_id: UUID) -> int:
     """Delete the user's expired posts and every copy of their text; returns how many posts went.
 
-    Call with the account locked (`users.lock_account`), in one transaction: a job still running
-    could otherwise save a new quote from a post after its copies were cleared.
+    Call with the account locked (`users.lock_account`), in one transaction: a job that is saving
+    could otherwise add a new quote from a post after its copies were cleared.
     """
     await _see_every_row(conn)
     params = {"user_id": user_id}
