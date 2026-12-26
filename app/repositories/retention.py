@@ -14,6 +14,7 @@ The user's own words live in more places than `items`. This module is the list o
 
 The purge can't reach a worker's memory. It makes an export start over (`_RESTART_EXPORTS`); an
 audit or edit test looks for the posts again when it saves, and leaves out the text of missing ones.
+Until it ends, at most two hours later, it goes on sending the posts it read to the model.
 
 What stays is the finding: its values, reliability, scores, the user's answers, and which post each
 piece of evidence pointed to. A new column that can hold the user's words has to be added here.

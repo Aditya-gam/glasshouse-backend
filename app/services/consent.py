@@ -67,9 +67,12 @@ class StalePolicyVersionError(Exception):
         super().__init__("policy_version is not the account's current_policy_version")
 
 
-async def require_consent(conn: AsyncConnection, purpose: Purpose) -> None:
-    """Block (raise) new processing unless the caller agreed to `purpose` under the current text."""
-    policy_version = await consents_repo.get_active_policy_version(conn, purpose)
+async def require_consent(conn: AsyncConnection, purpose: Purpose, *, hold: bool = False) -> None:
+    """Block (raise) new processing unless the caller agreed to `purpose` under the current text.
+
+    With `hold`, the answer stays true until `conn`'s transaction ends: a withdrawal waits for it.
+    """
+    policy_version = await consents_repo.get_active_policy_version(conn, purpose, hold=hold)
     if policy_version is None:
         raise ConsentRequiredError(purpose)
     if policy_version != get_consent_settings().current_policy_version:

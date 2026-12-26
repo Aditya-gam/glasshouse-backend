@@ -89,10 +89,12 @@ async def create_run(
         # No job will pick the run up. It goes entirely, not just its status: it holds the client's
         # idempotency key, and keeping it would answer every retry with this failure.
         async with scoped_transaction(engine, user_id) as conn:
-            await runs_repo.delete_queued_run(conn, run_id)
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="queue unavailable"
-        ) from exc
+            removed = await runs_repo.delete_queued_run(conn, run_id)
+        if removed:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="queue unavailable"
+            ) from exc
+        # Otherwise only the queue's answer was lost: a worker already has the run.
     return RunAccepted(run_id=run_id, status="queued")
 
 

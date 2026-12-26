@@ -138,11 +138,12 @@ async def set_run_status_where(
     return result.first() is not None
 
 
-async def delete_queued_run(conn: AsyncConnection, run_id: UUID) -> None:
-    """Remove a run whose job could not be queued; a no-op once a worker has claimed it."""
-    await conn.execute(
+async def delete_queued_run(conn: AsyncConnection, run_id: UUID) -> bool:
+    """Remove a run whose job could not be queued; False if a worker has claimed it after all."""
+    result = await conn.execute(
         text("DELETE FROM runs WHERE id = :id AND status = 'queued'"), {"id": run_id}
     )
+    return result.rowcount > 0
 
 
 async def fail_abandoned_model_runs(

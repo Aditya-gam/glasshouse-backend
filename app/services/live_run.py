@@ -60,7 +60,8 @@ class LiveRun:
             run = await runs_repo.get_run(conn, self.id)
             if run is None or run.status != "running":
                 raise RunStoppedError
-            await self._require_consents(conn)
+            for purpose in self._consents:
+                await require_consent(conn, purpose)
 
     @asynccontextmanager
     async def saving(self) -> AsyncIterator[AsyncConnection]:
@@ -70,12 +71,9 @@ class LiveRun:
                 conn, self.id, "succeeded", allowed_from=("running",), finished=True
             ):
                 raise RunStoppedError
-            await self._require_consents(conn)
+            for purpose in self._consents:  # held, so nothing is saved after a withdrawal
+                await require_consent(conn, purpose, hold=True)
             yield conn
-
-    async def _require_consents(self, conn: AsyncConnection) -> None:
-        for purpose in self._consents:
-            await require_consent(conn, purpose)
 
 
 async def claim_run(

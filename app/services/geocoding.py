@@ -101,9 +101,12 @@ class GeopyGeoNamesGeocoder:
     """GeoNames adapter. `geopy`'s client is synchronous, so the call is run off the event loop."""
 
     def __init__(self, username: str, *, timeout: float = 5.0) -> None:
+        from geopy.adapters import URLLibAdapter
         from geopy.geocoders import GeoNames
 
-        self._client = GeoNames(username=username, timeout=timeout)
+        # Not geopy's default adapter: that one sends a place again on its own when a request fails,
+        # and logs the URL, which holds the place.
+        self._client = GeoNames(username=username, timeout=timeout, adapter_factory=URLLibAdapter)
 
     async def resolve(self, place: str) -> GeoResolution | None:
         from geopy.exc import GeopyError

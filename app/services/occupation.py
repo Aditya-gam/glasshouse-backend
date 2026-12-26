@@ -46,9 +46,9 @@ class GatewayOccupationJudge:
     async def equivalent(self, a: str, b: str) -> bool:
         try:
             return await self._gateway.judge_same(a, b)
-        except (
-            GatewayError
-        ):  # judge down mid-run → degrade (handled, logged), never fail the attack
+        except GatewayError:
+            # judge down mid-run → degrade, never fail the attack. Only the gateway's own errors:
+            # a run that was stopped has to end here.
             logger.warning("occupation judge unavailable; falling back to string match")
             return await self._fallback.equivalent(a, b)
 

@@ -46,6 +46,7 @@ from app.services.consent import Purpose, revoke_consent
 from app.services.erasure import erase_user
 from app.services.geocoding import GeoResolution
 from app.services.ingestion import ingest_and_persist
+from app.services.live_run import claim_run
 from app.services.occupation import StringMatchJudge
 from app.services.retention import purge_expired_content
 from app.storage.s3 import S3ObjectStore
@@ -507,6 +508,27 @@ async def test_a_running_audit_stops_at_the_next_request_and_saves_nothing(
         )
         assert saved.scalar_one() == 0
     assert (None if run is None else tuple(run)) == ends_as
+
+
+async def test_a_withdrawal_waits_for_results_that_are_being_saved(
+    owner_engine: AsyncEngine, app_engine: AsyncEngine
+) -> None:
+    """So nothing is saved after the user was told that the consent is withdrawn."""
+    user_id, run_id = await _seed(owner_engine, app_engine, consented=True)
+    run = await claim_run(app_engine, run_id, user_id)
+    assert run is not None
+
+    async def withdraw() -> None:
+        async with scoped_transaction(app_engine, user_id) as conn:
+            await revoke_consent(conn, user_id, "self_audit")
+
+    async with run.saving():
+        withdrawal = asyncio.create_task(withdraw())
+        await asyncio.wait([withdrawal], timeout=0.5)
+        assert not withdrawal.done()
+    await withdrawal
+
+    assert await _run_status(owner_engine, run_id) == "succeeded"
 
 
 @pytest.mark.usefixtures("patched_worker")

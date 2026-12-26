@@ -28,12 +28,15 @@ async def has_active_consent(conn: AsyncConnection, purpose: str) -> bool:
     return result.first() is not None
 
 
-async def get_active_policy_version(conn: AsyncConnection, purpose: str) -> str | None:
-    """The policy version of the caller's active consent for `purpose`; None if there is none."""
-    result = await conn.execute(
-        text("SELECT policy_version FROM consents WHERE purpose = :purpose AND revoked_at IS NULL"),
-        {"purpose": purpose},
-    )
+async def get_active_policy_version(
+    conn: AsyncConnection, purpose: str, *, hold: bool = False
+) -> str | None:
+    """The policy version of the caller's active consent for `purpose`; None if there is none.
+
+    With `hold`, a withdrawal waits until `conn`'s transaction ends.
+    """
+    query = "SELECT policy_version FROM consents WHERE purpose = :purpose AND revoked_at IS NULL"
+    result = await conn.execute(text(f"{query} FOR SHARE" if hold else query), {"purpose": purpose})
     policy_version: str | None = result.scalar_one_or_none()
     return policy_version
 
