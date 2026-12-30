@@ -38,6 +38,28 @@ When the budget is spent, every call fails with HTTP 422. A failed call shows on
 HTTP status, in the app and in the proxy: the provider's error text can quote the user, so neither
 logs it. `app/gateway/slots.py` says which model fills which slot.
 
+### Try it on your own export
+Everything runs on this machine; only the model calls leave it. No Clerk account is needed: the
+frontend sends the id of a local user, which the API accepts only while `ENVIRONMENT` is `local`,
+`dev` or `test`.
+
+```bash
+docker compose --profile claude up -d --build   # after steps 1 to 4 above; `gateway` for local models
+make migrate                                    # creates the tables; again after every pull
+make local-user                                 # prints DEV_USER_ID=...
+```
+
+Then, in the frontend repo, with the id from above:
+
+```bash
+DEV_USER_ID=... pnpm dev:local                  # http://localhost:3000
+```
+
+The first import takes longer, because the worker downloads its embedding model. After that, 5,000
+comments took about 70 seconds on an M2 Pro. Findings say "Reliability not measured" until
+`scripts.seed_synthpai` and `scripts.run_eval` have run. `docker compose --profile claude down -v` deletes everything, the
+gateway's record of what was spent included.
+
 Files are kept in an S3-compatible object store: SeaweedFS from `docker-compose.yml` locally,
 Cloudflare R2 at deploy. `app/services/objects.py` encrypts every object before it leaves the process
 (AES-256-GCM, one key per object, wrapped in Postgres under the user's key), so the store holds only

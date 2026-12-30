@@ -2,7 +2,7 @@
 .DEFAULT_GOAL := help
 COMPOSE := docker compose
 
-.PHONY: help sync hooks dev up down logs test migrate openapi lint fmt typecheck check gateway-key
+.PHONY: help sync hooks dev up down logs test migrate openapi lint fmt typecheck check gateway-key local-user
 
 help: ## List available targets
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) \
@@ -51,3 +51,6 @@ check: lint typecheck ## All static checks (CI mirror)
 
 gateway-key: ## Issue the app's key for the paid Claude proxy, once (budget: 60 USD)
 	$(COMPOSE) --profile claude exec litellm-claude python /app/issue_key.py
+
+local-user: ## Create (or show) the user for trying the app locally without Clerk
+	@$(COMPOSE) exec -T db psql -U glasshouse -d glasshouse -qtA -v ON_ERROR_STOP=1 -c "INSERT INTO users (clerk_user_id) VALUES ('local') ON CONFLICT (clerk_user_id) DO UPDATE SET clerk_user_id = EXCLUDED.clerk_user_id RETURNING 'DEV_USER_ID=' || id"
