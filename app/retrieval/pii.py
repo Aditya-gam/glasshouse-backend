@@ -2,8 +2,9 @@
 
 Items carrying explicit location / identity tokens are high-value and must never be ranked out of
 the evidence set. A DI port keeps the (heavy) detector swappable and lets tests inject a fake — the
-real Presidio engine loads a spaCy model on construction (download once: `spacy download
-en_core_web_lg`), so CI uses the fake and never constructs it.
+real Presidio engine loads a spaCy model on construction, so CI uses the fake and never constructs
+it. The model is the `models` dependency group: without it Presidio tries to install it with pip,
+which the images don't have, and that ends the whole worker process.
 """
 
 from functools import lru_cache

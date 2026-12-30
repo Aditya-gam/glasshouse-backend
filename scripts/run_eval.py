@@ -6,7 +6,7 @@ migration); calls the real LiteLLM gateway, so it is never part of CI (the CI fl
 runs a fixed slice with a cheap/local profile). Run `scripts.seed_synthpai` first.
 
 Usage:
-    uv run python -m scripts.run_eval [--limit N]
+    uv run --group models python -m scripts.run_eval [--limit N]
 
 `--limit N` benchmarks only the first N personas (the fixed, deterministic slice). Requires
 `DATABASE_URL` + `MASTER_KEY` in the environment (`.env`).

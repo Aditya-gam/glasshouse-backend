@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.9
 # Multi-target image for the Glasshouse backend.
-#   dev    — slim, hot-reload; source is bind-mounted at runtime (docker-compose), .venv baked
+#   dev    — slim, hot-reload; source is bind-mounted at runtime (docker-compose), venv baked
 #   api    — distroless prod; serves FastAPI via uvicorn
 #   worker — distroless prod; runs the arq worker (WorkerSettings lands at M1.9)
 # Build a target: docker build --target api -t glasshouse-api .
@@ -23,20 +23,23 @@ RUN uv python install ${PYTHON_VERSION}
 RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=bind,source=uv.lock,target=uv.lock \
     --mount=type=bind,source=pyproject.toml,target=pyproject.toml \
-    uv sync --frozen --no-install-project --no-dev
+    uv sync --frozen --no-install-project --no-dev --group models
 COPY . /app
 
-# ---- dev: slim + hot-reload; deps baked so a named volume seeds /app/.venv ----
+# ---- dev: slim + hot-reload; deps baked outside /app, where the bind-mounted source hides nothing
+# and a rebuild always takes effect (a volume over /app/.venv kept the packages of its first build) ----
 FROM ${UV_IMAGE} AS dev
 ENV UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy \
+    UV_PROJECT_ENVIRONMENT=/opt/venv \
+    VIRTUAL_ENV=/opt/venv \
     PYTHONPATH=/app \
-    PATH="/app/.venv/bin:${PATH}"
+    PATH="/opt/venv/bin:${PATH}"
 WORKDIR /app
 RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=bind,source=uv.lock,target=uv.lock \
     --mount=type=bind,source=pyproject.toml,target=pyproject.toml \
-    uv sync --frozen --no-install-project
+    uv sync --frozen --no-install-project --group models
 EXPOSE 8000
 # Source arrives via bind-mount; --reload watches it.
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--reload"]

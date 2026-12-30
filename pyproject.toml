@@ -43,6 +43,12 @@ dev = [
     "pyyaml>=6.0",
     "types-pyyaml>=6.0.12",
 ]
+# The language model behind the personal-data detector (app/retrieval/pii.py). Every real audit needs
+# it. The images install this group; the tests use a fake detector, so CI skips the 400 MB.
+models = ["en-core-web-lg"]
+
+[tool.uv.sources]
+en-core-web-lg = { url = "https://github.com/explosion/spacy-models/releases/download/en_core_web_lg-3.8.0/en_core_web_lg-3.8.0-py3-none-any.whl" }
 
 [tool.ruff]
 line-length = 100

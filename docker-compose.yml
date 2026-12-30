@@ -9,8 +9,7 @@ x-app: &app
     context: .
     target: dev
   volumes:
-    - .:/app                # bind-mount source for hot-reload
-    - venv:/app/.venv       # mask the host path; seeded from the image's baked venv
+    - .:/app                # bind-mount source for hot-reload; the image's venv is in /opt
   tmpfs:
     - /app/gateway          # hides gateway/.env (the provider key) from every app container
     - /app/.claude          # and the copies in git worktrees, which live inside the checkout
@@ -119,10 +118,14 @@ services:
     image: &litellm-image ghcr.io/berriai/litellm:v1.108.33@sha256:3cb4df70b7ef8029c6b8cbf7421b11b96e4eee9636bb8e49bdf47f4737eef35c
     profiles: ["gateway"]
     command: ["--config", "/app/config.yaml", "--port", "4000"]
-    environment: &litellm-environment
-      LITELLM_LOCAL_MODEL_COST_MAP: "true"   # prices from the pinned image, not from the internet
-      LITELLM_LOG: CRITICAL   # at ERROR it writes a failed call's error, which can quote the user
-      DISABLE_ADMIN_UI: "true"
+    environment:
+      <<: &litellm-environment
+        LITELLM_LOCAL_MODEL_COST_MAP: "true"   # prices from the pinned image, not from the internet
+        LITELLM_LOG: CRITICAL   # at ERROR it writes a failed call's error, which can quote the user
+        DISABLE_ADMIN_UI: "true"
+      # Without a master key this version starts only with this. It guards nothing here: the models
+      # are free, no key is stored, and the port is published on this machine only.
+      LITELLM_DANGEROUSLY_PERMIT_WEAK_OR_UNSET_MASTER_KEY: "true"
     volumes:
       - ./gateway/config.yaml:/app/config.yaml:ro
     ports:
@@ -189,6 +192,5 @@ networks:
 volumes:
   pgdata:
   objects:
-  venv:
   ollama:
   gatewaydata:
